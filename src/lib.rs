@@ -21,8 +21,18 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const NO_PANIC: &str = "no-panic";
 pub const NO_SWALLOW: &str = "no-swallow";
 pub const NO_TRACE: &str = "no-trace";
+pub const NO_STUCK_FLAG: &str = "no-stuck-flag";
+pub const NO_DISCARD: &str = "no-discard";
+pub const NO_CATCH_ALL: &str = "no-catch-all";
 pub const BAD_ALLOW: &str = "bad-allow";
-const ALLOWABLE: &[&str] = &[NO_PANIC, NO_SWALLOW, NO_TRACE];
+const ALLOWABLE: &[&str] = &[
+    NO_PANIC,
+    NO_SWALLOW,
+    NO_TRACE,
+    NO_STUCK_FLAG,
+    NO_DISCARD,
+    NO_CATCH_ALL,
+];
 
 #[derive(Debug, PartialEq, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -162,6 +172,32 @@ pub struct Function {
     /// Every local binding, so a review can see through a rename.
     #[serde(skip)]
     pub(crate) locals: Vec<String>,
+    /// Findings read from the body rather than `nodes`; see `BodyCheck`.
+    #[serde(skip)]
+    pub(crate) body_findings: Vec<Finding>,
+    #[serde(skip)]
+    pub(crate) catch_alls: Vec<CatchAll>,
+    /// The enum this fn returns as its `Result` error, as (crate root file,
+    /// key in `Report::enums`), when the error type names one.
+    #[serde(skip)]
+    pub(crate) error_enum: Option<(String, String)>,
+}
+
+/// A `match` that names some variants of `enum_name` and sends the rest to
+/// one arm, which also takes any variant added later.
+#[derive(Debug, Clone)]
+pub(crate) struct CatchAll {
+    /// The enum as the patterns name it, `Self` replaced by the impl type.
+    pub enum_path: Vec<String>,
+    /// The module the `match` is in.
+    pub module: String,
+    /// Modules of the crate roots, which `crate::` names.
+    pub roots: Vec<String>,
+    /// Root files of the fn's crates, which key `Report::enums`.
+    pub crates: Vec<String>,
+    pub named: Vec<String>,
+    pub line: usize,
+    pub allowed: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Clone, Serialize)]
@@ -212,6 +248,11 @@ pub struct Report {
     /// (file, module, source), walked in `finish` once every signature is known.
     #[serde(skip)]
     pending: Vec<(String, String, String)>,
+    /// Variants of each enum outside test code, for `no-catch-all`: by crate
+    /// root file, then by module path, so a binary's and its library's
+    /// same-named root enums stay apart.
+    #[serde(skip)]
+    pub(crate) enums: HashMap<String, HashMap<String, HashSet<String>>>,
 }
 
 fn line(s: &impl Spanned) -> usize {
@@ -801,6 +842,8 @@ struct IndexEntry {
     field: bool,
     /// A field's struct's type parameters, which `returns` may name.
     params: Vec<String>,
+    /// The declared return type, for what a call's result holds; see `Index::holds`.
+    ret: Option<Type>,
 }
 
 /// A module a struct path can name.
@@ -910,6 +953,16 @@ struct Index<'a> {
     roots: Vec<String>,
     /// The module-level `use` items of those crates, to follow re-exports.
     uses: Vec<&'a [UseEntry]>,
+    /// The root files of those crates, which key `Report::enums`.
+    krate_files: Vec<String>,
+    /// Helper methods across those crates; see `crate_helpers`.
+    helpers: Helpers,
+    /// Declared variant fields of each of those crates' enums; see `Enums`.
+    variants: Vec<&'a HashMap<String, Variants>>,
+    /// Names of the types those crates declare; see `ownership`.
+    declared: HashSet<String>,
+    /// Their consts and statics; see `Enums::consts`.
+    consts: Vec<&'a HashMap<String, Vec<Option<syn::Type>>>>,
 }
 
 /// A module-level `use` item: `name` in `module` is `path`. A glob's name is `*`.
@@ -935,7 +988,149 @@ fn use_entries(module: &str, c: &Collector) -> Vec<UseEntry> {
     out
 }
 
+/// A module path as a call names it: `a::State<T>` (a generic impl's)
+/// is `a::State`, and `a::<State as Tr>` (a trait impl's) is `a::State` too.
+fn bare_module(m: &str) -> String {
+    let mut parts = vec![String::new()];
+    let mut depth = 0;
+    let mut chars = m.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ':' if depth == 0 && chars.peek() == Some(&':') => {
+                chars.next();
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(p) = parts.last_mut() {
+            p.push(c);
+        }
+    }
+    let bare = |p: &str| {
+        let p = p
+            .strip_prefix('<')
+            .map_or(p, |q| q.split(" as ").next().unwrap_or(q));
+        p.split('<').next().unwrap_or(p).trim().to_string()
+    };
+    parts.iter().map(|p| bare(p)).collect::<Vec<_>>().join("::")
+}
+
+/// What a call's result holds, by its callee's declared return type.
+type Calls<'c> = &'c dyn Fn(&Callee, &[String]) -> Option<Ownership>;
+
 impl Index<'_> {
+    /// What the result of `c`, called from `module` (in `current`'s impl),
+    /// holds by its declared return type: `None` unless the crate surely
+    /// declares the callee, and unknown when the fns it could be disagree.
+    /// Stricter than `resolve`, whose guess only names an error.
+    /// `qual` is the path before the name: `[crate, a]` in `crate::a::flag()`.
+    fn holds(
+        &self,
+        c: &Callee,
+        qual: &[String],
+        module: &str,
+        current: Option<&str>,
+    ) -> Option<Ownership> {
+        // `use a::flag as get_shared;` or `use a::State as S;`: the call names
+        // what the import brought in, as written in the importing module.
+        let first = qual.first().unwrap_or(&c.name);
+        let import = (self.uses.iter().flat_map(|u| u.iter()))
+            .find(|u| !c.method && u.module == module && u.name == *first);
+        let Some(u) = import else {
+            return self.declared_holds(c, qual, module, current);
+        };
+        let mut path = u.path.clone();
+        if !qual.is_empty() {
+            path.extend(qual[1..].iter().cloned());
+            path.push(c.name.clone());
+        }
+        let (name, qual) = path.split_last()?;
+        let c = Callee {
+            owner: qual.last().cloned(),
+            name: name.clone(),
+            method: false,
+        };
+        self.declared_holds(&c, qual, module, current)
+    }
+
+    /// `holds` once imports are resolved: the fns `c` can name are in the
+    /// modules its path names, else in the caller's module or one it
+    /// glob-imports. Same-named fns elsewhere are unrelated.
+    fn declared_holds(
+        &self,
+        c: &Callee,
+        qual: &[String],
+        module: &str,
+        current: Option<&str>,
+    ) -> Option<Ownership> {
+        let owner =
+            (c.owner.as_deref()).map(|o| if o == "Self" { current.unwrap_or(o) } else { o });
+        let named = || {
+            (self.file.iter())
+                .chain(self.krates.iter().flat_map(|k| k.iter()))
+                .filter(|e| e.name == c.name && !e.field)
+        };
+        // Fns of `owner` (`None`: free fns) in the modules `path` names: the
+        // first that has any, as `exact_modules` orders them (the caller's own
+        // `State` before the root's), never pooled across them.
+        let in_path = |path: &[String], owner: Option<&str>| -> Vec<&IndexEntry> {
+            let ws = exact_modules(path, module, &self.roots);
+            ws.iter()
+                .map(|w| {
+                    named()
+                        .filter(|e| e.owner.as_deref() == owner)
+                        .filter(|e| w.matches(&bare_module(&e.module)))
+                        .collect::<Vec<_>>()
+                })
+                .find(|found| !found.is_empty())
+                .unwrap_or_default()
+        };
+        // A bare name: the caller's module's, else one a `use x::*` brings in.
+        let bare = |owner: Option<&str>| -> Vec<&IndexEntry> {
+            let mut at = owner.map_or(vec![], |o| vec![o.to_string()]);
+            let here = in_path(&at, owner);
+            if !here.is_empty() {
+                return here;
+            }
+            let globs = (self.uses.iter().flat_map(|u| u.iter()))
+                .filter(|u| u.module == module && u.name == "*");
+            let mut found = vec![];
+            for g in globs {
+                at = g.path.clone();
+                at.extend(owner.map(str::to_string));
+                found.extend(in_path(&at, owner));
+            }
+            found
+        };
+        let picked: Vec<&IndexEntry> = match owner {
+            // `a::State::flag()`: `State` in module `a`, not every `State`. A
+            // method's module ends in its type's name, so the whole path matches.
+            Some(o) if o.starts_with(char::is_uppercase) && qual.len() >= 2 => {
+                in_path(qual, Some(o))
+            }
+            Some(o) if o.starts_with(char::is_uppercase) => bare(Some(o)),
+            // `x.get()`: whose `get` depends on the type of `x`, which syntax can't tell.
+            _ if c.method => return None,
+            // `crate::flag()`, `super::flag()`, `a::flag()`: the module the path names.
+            _ if !qual.is_empty() => in_path(qual, None),
+            _ => bare(None),
+        };
+        let mut held = (picked.iter()).map(|e| {
+            e.ret
+                .as_ref()
+                .map_or(Ownership::Owned, |t| ownership(t, &self.declared))
+        });
+        let first = held.next()?;
+        Some(if held.all(|h| h == first) {
+            first
+        } else {
+            Ownership::Unknown
+        })
+    }
+
     /// The callee's return type, or `None` when it's unknown or ambiguous.
     fn resolve(&self, c: &Callee, current: Option<&str>) -> Option<&Returns> {
         let owner = c
@@ -2619,6 +2814,14 @@ fn parse_allows(src: &str) -> (Vec<Allow>, Vec<(usize, String)>) {
     (allows, bad)
 }
 
+/// Allow comments count on the line above an expression, or on any line of it.
+fn allowed_at(allows: &[Allow], rule: &str, first: usize, last: usize) -> Option<String> {
+    let hit = allows
+        .iter()
+        .find(|a| a.rule == rule && a.line + 1 >= first && a.line <= last);
+    hit.map(|a| a.reason.clone())
+}
+
 struct Walker<'a> {
     index: &'a Index<'a>,
     /// The `use` items this fn can see, innermost scope first.
@@ -2915,11 +3118,7 @@ impl<'a> Walker<'a> {
 
     /// Allow comments count on the line above an expression, or on any line of it.
     fn allowed(&self, rule: &str, first: usize, last: usize) -> Option<String> {
-        let hit = self
-            .allows
-            .iter()
-            .find(|a| a.rule == rule && a.line + 1 >= first && a.line <= last);
-        hit.map(|a| a.reason.clone())
+        allowed_at(self.allows, rule, first, last)
     }
 
     fn swallow(&mut self, whole: proc_macro2::Span, how: &str, target: &Expr) {
@@ -3331,6 +3530,2781 @@ pub(crate) fn add_findings(nodes: &[Node], f: &Function, out: &mut Vec<Finding>)
     }
 }
 
+/// Something a fn does that it must undo on every exit: a flag set, a
+/// counter bumped, a lock taken, a key inserted.
+#[derive(Clone, Debug)]
+struct Write {
+    /// Pairs a write with its undo: the receiver and what was done to it.
+    key: String,
+    /// The receiver's first name, to tell a local (gone after any exit)
+    /// from state that outlives the fn.
+    root: String,
+    /// What stays behind when the undo is skipped.
+    left: String,
+    /// What the undo is, for the message.
+    undo: String,
+    on: bool,
+    /// Only a shared handle has it (atomics, locks, semaphores), so a
+    /// `.clone()` of the receiver still points at the same state.
+    shared: bool,
+    /// False for a helper that can return before its undo: it shows the fn
+    /// manages this state, but it doesn't undo it on every path.
+    sure: bool,
+}
+
+/// Method pairs where the second undoes the first. `true` means the first
+/// argument says what is undone, as in `insert(id)` and `remove(&id)`.
+const UNDO_PAIRS: &[(&str, &str, bool)] = &[
+    ("lock", "unlock", false),
+    ("acquire", "release", false),
+    ("insert", "remove", true),
+    ("push", "pop", false),
+    ("fetch_add", "fetch_sub", true),
+    ("inc", "dec", false),
+    ("increment", "decrement", false),
+];
+
+/// When a macro argument's code runs.
+#[derive(Clone, PartialEq)]
+enum Runs {
+    Always,
+    /// Only sometimes.
+    Maybe,
+    /// A `matches!` guard: run only when the pattern matches, with the names
+    /// the pattern binds in scope.
+    Guard(Vec<String>),
+    /// Only when an assertion fails, just before it panics: an `assert!` message.
+    BeforePanic,
+    /// A macro of unknown expansion, which may drop or repeat it.
+    Unknown,
+}
+
+/// Standard macros whose syntax and evaluation are known; see `macro_run`.
+const RUNS_ARGS: &[&str] = &[
+    "format",
+    "format_args",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "write",
+    "writeln",
+    "vec",
+    "dbg",
+    "matches",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "panic",
+    "unreachable",
+    "todo",
+    "unimplemented",
+];
+
+/// The code a macro runs from its arguments, and when, plus whether the macro
+/// always panics. Standard macros are read by their own syntax:
+/// `vec![x; n]`, `matches!(e, Pat if guard)`, comma lists otherwise. Any other
+/// macro's arguments are `Unknown`. `None` for macros that never run their
+/// arguments: `debug_assert!` is skipped in release builds, and `cfg!` and
+/// the like run no code.
+fn macro_run(m: &syn::Macro) -> Option<(Vec<(Expr, Runs)>, bool)> {
+    let name = m
+        .path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default();
+    if name.starts_with("debug_assert")
+        || ["cfg", "stringify", "concat", "include", "env"].contains(&name.as_str())
+    {
+        return None;
+    }
+    let listed = |always: usize, otherwise: Runs| -> Vec<(Expr, Runs)> {
+        leading_exprs(m)
+            .into_iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let runs = if i < always {
+                    Runs::Always
+                } else {
+                    otherwise.clone()
+                };
+                (e, runs)
+            })
+            .collect()
+    };
+    let args = match name.as_str() {
+        "vec" => vec_args(m).unwrap_or_else(|| listed(usize::MAX, Runs::Always)),
+        "matches" => matches_args(m).unwrap_or_else(|| listed(1, Runs::Maybe)),
+        "assert" => listed(1, Runs::BeforePanic),
+        "assert_eq" | "assert_ne" => listed(2, Runs::BeforePanic),
+        n if RUNS_ARGS.contains(&n) => listed(usize::MAX, Runs::Always),
+        _ => listed(0, Runs::Unknown),
+    };
+    let panics = ["panic", "unreachable", "todo", "unimplemented"].contains(&name.as_str());
+    Some((args, panics))
+}
+
+/// `vec![elem; count]`: both run.
+fn vec_args(m: &syn::Macro) -> Option<Vec<(Expr, Runs)>> {
+    m.parse_body_with(|input: syn::parse::ParseStream| {
+        let elem: Expr = input.parse()?;
+        input.parse::<Token![;]>()?;
+        let count: Expr = input.parse()?;
+        Ok(vec![(elem, Runs::Always), (count, Runs::Always)])
+    })
+    .ok()
+}
+
+/// `matches!(e, Pat if guard)`: the scrutinee runs, the guard only when the
+/// pattern matches.
+fn matches_args(m: &syn::Macro) -> Option<Vec<(Expr, Runs)>> {
+    m.parse_body_with(|input: syn::parse::ParseStream| {
+        let scrutinee: Expr = input.parse()?;
+        input.parse::<Token![,]>()?;
+        let pat = syn::Pat::parse_multi_with_leading_vert(input)?;
+        let mut out = vec![(scrutinee, Runs::Always)];
+        if input.parse::<Option<Token![if]>>()?.is_some() {
+            out.push((input.parse::<Expr>()?, Runs::Guard(pat_names(&pat))));
+        }
+        input.parse::<Option<Token![,]>>()?;
+        Ok(out)
+    })
+    .ok()
+}
+
+/// Comma-separated expressions from the start of a macro's tokens, up to the
+/// first argument that isn't one.
+fn leading_exprs(m: &syn::Macro) -> Vec<Expr> {
+    use syn::parse::discouraged::Speculative;
+    m.parse_body_with(|input: syn::parse::ParseStream| {
+        let mut out = vec![];
+        while !input.is_empty() {
+            let fork = input.fork();
+            let Ok(e) = fork.parse::<Expr>() else { break };
+            if !(fork.is_empty() || fork.peek(Token![,])) {
+                break;
+            }
+            input.advance_to(&fork);
+            out.push(e);
+            if input.parse::<Option<Token![,]>>()?.is_none() {
+                break;
+            }
+        }
+        input.parse::<TokenStream>()?;
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
+/// Does `s` undo `key` on some paths but not all, as a closure called on
+/// the spot that can return first, or `if busy.swap(false, ..) { set again }`?
+fn may_undo(s: &Stmt, key: &str, root: &str, owner: Option<&str>, helpers: &Helpers) -> bool {
+    // Only something that always attempts the undo: a reset made only in
+    // one branch (`if ok() { reset() }`) may be a deliberate choice to keep it.
+    let e = match s {
+        Stmt::Expr(e, _) => e,
+        Stmt::Local(l) => match &l.init {
+            Some(i) => &*i.expr,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let attempts = match e {
+        Expr::Call(c) => called_closure(c).is_some(),
+        Expr::If(i) => write_of(&i.cond, owner, helpers).is_some_and(|w| w.key == key && !w.on),
+        _ => false,
+    };
+    if !attempts {
+        return false;
+    }
+    let t = Track::new(key, root, owner, helpers);
+    let end = t
+        .stmts(std::slice::from_ref(s), State::Set)
+        .join(t.exits.get());
+    end == State::Either
+}
+
+/// The closure in `(|| ..)()`, called where it's written with no arguments.
+fn called_closure(c: &syn::ExprCall) -> Option<&syn::ExprClosure> {
+    let mut f = &*c.func;
+    while let Expr::Paren(p) = f {
+        f = &p.expr;
+    }
+    match f {
+        // An `async` closure called only makes a future, which needn't be polled.
+        Expr::Closure(cl)
+            if c.args.is_empty() && cl.inputs.is_empty() && cl.asyncness.is_none() =>
+        {
+            Some(cl)
+        }
+        _ => None,
+    }
+}
+
+/// `self.a.b().c` -> `self`.
+fn root_name(mut e: &Expr) -> String {
+    loop {
+        e = match e {
+            Expr::Field(f) => &f.base,
+            Expr::MethodCall(m) => &m.receiver,
+            Expr::Index(i) => &i.expr,
+            Expr::Paren(p) => &p.expr,
+            Expr::Reference(r) => &r.expr,
+            Expr::Unary(u) => &u.expr,
+            Expr::Try(t) => &t.expr,
+            Expr::Path(p) => {
+                return p
+                    .path
+                    .segments
+                    .first()
+                    .map(|s| s.ident.to_string())
+                    .unwrap_or_default();
+            }
+            _ => return String::new(),
+        }
+    }
+}
+
+/// Helper methods that leave one piece of `self` state set or undone:
+/// `fn start(&self) { self.busy.store(true, ..) }`. Keyed by module, impl
+/// type and method, with every module that defines each (type, method), so
+/// `a::U::start` never stands in for `b::U::start`.
+#[derive(Default, Clone)]
+struct Helpers {
+    writes: HashMap<(String, String, String), Write>,
+    defined: HashMap<(String, String), HashSet<String>>,
+}
+
+/// How `write_of` names the impl a call is made from: its module and type.
+fn owner_key(module: &str, ty: &str) -> String {
+    format!("{module}|{ty}")
+}
+
+impl Helpers {
+    /// The helper `self.method()` calls from `owner` (see `owner_key`): the
+    /// one in the caller's module, else the only module defining it. When
+    /// several do and none is the caller's, the type is ambiguous: none.
+    fn get(&self, owner: &str, method: &str) -> Option<&Write> {
+        let (module, ty) = owner.rsplit_once('|').unwrap_or(("", owner));
+        let mods = self.defined.get(&(ty.to_string(), method.to_string()))?;
+        let module = if mods.contains(module) {
+            module
+        } else if let [only] = &mods.iter().collect::<Vec<_>>()[..] {
+            only.as_str()
+        } else {
+            return None;
+        };
+        self.writes
+            .get(&(module.to_string(), ty.to_string(), method.to_string()))
+    }
+
+    fn extend(&mut self, other: &Helpers) {
+        self.writes
+            .extend(other.writes.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for (k, mods) in &other.defined {
+            self.defined
+                .entry(k.clone())
+                .or_default()
+                .extend(mods.iter().cloned());
+        }
+    }
+}
+
+/// A write, also as an `if` condition: `x.store(true, ..)`, `x.swap(true, ..)`,
+/// `x.set(true)`, `x = true`, `x += 1`, a method from `UNDO_PAIRS`, or a call
+/// to a helper in `helpers`.
+fn write_of(e: &Expr, owner: Option<&str>, helpers: &Helpers) -> Option<Write> {
+    let bool_lit = |e: &Expr| match e {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Bool(b),
+            ..
+        }) => Some(b.value),
+        _ => None,
+    };
+    let flag = |target: &Expr, on: bool, shared: bool| {
+        let shown = canon(target);
+        Write {
+            key: shown.clone(),
+            root: root_name(target),
+            left: format!("`{shown}` still true"),
+            undo: "its reset".into(),
+            on,
+            shared,
+            sure: true,
+        }
+    };
+    match e {
+        Expr::MethodCall(m) => {
+            let method = m.method.to_string();
+            if ["store", "swap", "set"].contains(&method.as_str()) {
+                // `store` and `swap` are atomics'; `set` is a `Cell`'s, which a clone copies.
+                let on = bool_lit(m.args.first()?)?;
+                return Some(flag(&m.receiver, on, method != "set"));
+            }
+            if matches!(&*m.receiver, Expr::Path(p) if p.path.is_ident("self"))
+                && let Some(w) = helpers.get(owner?, &method)
+            {
+                return Some(w.clone());
+            }
+            let &(set, undo, keyed) = UNDO_PAIRS
+                .iter()
+                .find(|(set, undo, _)| method == *set || method == *undo)?;
+            let recv = canon(&*m.receiver);
+            let arg = match (keyed, m.args.first()) {
+                (true, Some(a)) => canon(a).trim_start_matches('&').trim().to_string(),
+                (true, None) => return None,
+                (false, _) => String::new(),
+            };
+            let shown = if keyed { arg.clone() } else { "..".into() };
+            Some(Write {
+                key: format!("{recv}.{set}({arg})"),
+                root: root_name(&m.receiver),
+                left: format!("`{recv}.{set}({shown})` still in effect"),
+                undo: format!("its `{undo}`"),
+                on: method == set,
+                shared: ["lock", "acquire", "fetch_add"].contains(&set),
+                sure: true,
+            })
+        }
+        Expr::Assign(a) => Some(flag(&a.left, bool_lit(&a.right)?, false)),
+        Expr::Binary(b) if matches!(b.op, syn::BinOp::AddAssign(_) | syn::BinOp::SubAssign(_)) => {
+            let (lhs, rhs) = (canon(&*b.left), canon(&*b.right));
+            Some(Write {
+                key: format!("{lhs} += {rhs}"),
+                root: root_name(&b.left),
+                left: format!("`{lhs} += {rhs}` still counted"),
+                undo: format!("its `-= {rhs}`"),
+                on: matches!(b.op, syn::BinOp::AddAssign(_)),
+                shared: false,
+                sure: true,
+            })
+        }
+        // The condition's write, unless a branch writes it back the other way.
+        Expr::If(i) => {
+            let w = write_of(&i.cond, owner, helpers)?;
+            let mut back = Rewrites {
+                key: &w.key,
+                on: !w.on,
+                owner,
+                helpers,
+                found: false,
+            };
+            back.visit_block(&i.then_branch);
+            if let Some((_, e)) = &i.else_branch {
+                back.visit_expr(e);
+            }
+            (!back.found).then_some(w)
+        }
+        // `(|| self.busy.set(false))()`: a closure called on the spot runs now.
+        Expr::Call(c) if called_closure(c).is_some() => {
+            write_of(&called_closure(c)?.body, owner, helpers)
+        }
+        // `unsafe { raw.unlock() }`: a block that only does the write.
+        Expr::Unsafe(syn::ExprUnsafe { block, .. }) | Expr::Block(syn::ExprBlock { block, .. })
+            if block.stmts.len() == 1 =>
+        {
+            stmt_write(&block.stmts[0], owner, helpers)
+        }
+        Expr::Unary(u) => write_of(&u.expr, owner, helpers),
+        Expr::Paren(p) => write_of(&p.expr, owner, helpers),
+        _ => None,
+    }
+}
+
+fn stmt_write(s: &Stmt, owner: Option<&str>, helpers: &Helpers) -> Option<Write> {
+    match s {
+        Stmt::Expr(e, _) => write_of(e, owner, helpers),
+        Stmt::Local(l) => write_of(&l.init.as_ref()?.expr, owner, helpers),
+        _ => None,
+    }
+}
+
+/// What a method leaves behind on `self`, if it's exactly one thing: the last
+/// top-level write to each piece of state, with the ones it undoes dropped.
+/// `helpers` are the ones found so far, so a helper can call a helper.
+fn helper_write(block: &Block, owner: &str, helpers: &Helpers) -> Option<Write> {
+    let mut net: Vec<(usize, Write)> = vec![];
+    for (i, s) in block.stmts.iter().enumerate() {
+        if let Some(w) = stmt_write(s, Some(owner), helpers).filter(|w| w.root == "self") {
+            net.retain(|(_, n)| n.key != w.key);
+            net.push((i, w));
+        }
+    }
+    let [(at, w)] = &net[..] else {
+        return None;
+    };
+    // It must happen on every exit: no `?` or `return` before it, its own
+    // arguments included.
+    let mut exits = Exits {
+        key: "",
+        root: "",
+        owner: Some(owner),
+        helpers,
+        shadow: 0,
+        out: vec![],
+    };
+    block.stmts[..*at].iter().for_each(|s| exits.visit_stmt(s));
+    exits.visit_write(&block.stmts[*at]);
+    // And it stays that way to the end on every path: a later write back is
+    // fine only when another reliably follows it.
+    let track = Track::new(&w.key, "self", Some(owner), helpers);
+    let want = if w.on { State::Set } else { State::Undone };
+    let stays = track.ends_in(&block.stmts[at + 1..], want, want);
+    // A wrapped helper's own uncertainty carries through: `self.maybe_finish()`.
+    let sure = exits.out.is_empty() && stays && w.sure;
+    // A set that may not happen sets nothing a caller can rely on; an undo
+    // that may not happen is kept as a maybe.
+    (sure || !w.on).then(|| Write { sure, ..w.clone() })
+}
+
+/// What a piece of state is after some code, on every path through it.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum State {
+    Set,
+    Undone,
+    /// Set on some paths and undone on others.
+    Either,
+    /// No path gets here: every one returned first.
+    Never,
+}
+
+impl State {
+    fn join(self, other: State) -> State {
+        match (self, other) {
+            (State::Never, s) | (s, State::Never) => s,
+            (a, b) if a == b => a,
+            _ => State::Either,
+        }
+    }
+}
+
+/// Follows one piece of state through code to its end and to each `return`
+/// or `?` on the way: writes in sequence, both sides of an `if`, each
+/// `match` arm, a loop body run or not. Closures and `async` blocks don't run
+/// here. Past a binding that shadows `root`, its writes are someone else's.
+struct Track<'f> {
+    key: &'f str,
+    root: &'f str,
+    owner: Option<&'f str>,
+    helpers: &'f Helpers,
+    /// The state at every exit seen so far, joined.
+    exits: std::cell::Cell<State>,
+    /// Loops and labelled blocks being walked, innermost last, with the
+    /// states their `break`s and `continue`s carry to them.
+    jumps: std::cell::RefCell<Vec<JumpTarget>>,
+}
+
+struct JumpTarget {
+    label: Option<String>,
+    is_loop: bool,
+    breaks: State,
+    continues: State,
+}
+
+impl<'f> Track<'f> {
+    fn new(key: &'f str, root: &'f str, owner: Option<&'f str>, helpers: &'f Helpers) -> Self {
+        Track {
+            key,
+            root,
+            owner,
+            helpers,
+            exits: std::cell::Cell::new(State::Never),
+            jumps: std::cell::RefCell::new(vec![]),
+        }
+    }
+
+    /// Records a `break` or `continue` leaving with `s`. A plain one goes to
+    /// the innermost loop; a labelled one to its label.
+    fn jump(&self, label: Option<&syn::Lifetime>, s: State, is_break: bool) {
+        let mut jumps = self.jumps.borrow_mut();
+        let name = label.map(|l| l.ident.to_string());
+        let target = jumps.iter_mut().rev().find(|t| match &name {
+            Some(n) => t.label.as_deref() == Some(n.as_str()),
+            None => t.is_loop,
+        });
+        match target {
+            Some(t) if is_break => t.breaks = t.breaks.join(s),
+            Some(t) => t.continues = t.continues.join(s),
+            // Out of what's tracked, like a loop around a closure: an exit.
+            None => self.exit(s),
+        }
+    }
+
+    /// Walks `f` as the body of a jump target, returning what it ended in
+    /// and what its jumps carried.
+    fn target(
+        &self,
+        label: Option<&syn::Label>,
+        is_loop: bool,
+        f: impl FnOnce() -> State,
+    ) -> (State, State, State) {
+        self.jumps.borrow_mut().push(JumpTarget {
+            label: label.map(|l| l.name.ident.to_string()),
+            is_loop,
+            breaks: State::Never,
+            continues: State::Never,
+        });
+        let end = f();
+        let t = self.jumps.borrow_mut().pop();
+        t.map_or((end, State::Never, State::Never), |t| {
+            (end, t.breaks, t.continues)
+        })
+    }
+
+    /// Does `stmts`, starting from `start`, end in `want` on every path,
+    /// including every exit partway?
+    fn ends_in(&self, stmts: &[Stmt], start: State, want: State) -> bool {
+        let end = self.stmts(stmts, start);
+        let ok = |s: State| s == want || s == State::Never;
+        ok(end) && ok(self.exits.get())
+    }
+
+    /// A macro's arguments by when they run: in order when always, joined
+    /// with "not run" when only sometimes. The ones that run only when an
+    /// assertion fails run in order from there, so a `?` among them leaves
+    /// with what the ones before it did; that path then panics. A guard whose
+    /// pattern binds `root` writes the binding.
+    fn mac(&self, m: &syn::Macro, s: State) -> State {
+        let Some((args, panics)) = macro_run(m) else {
+            return s;
+        };
+        let (mut s, mut failing) = (s, None);
+        for (a, runs) in &args {
+            match runs {
+                Runs::Always => s = self.expr(a, s),
+                Runs::Guard(names) if names.iter().any(|n| n == self.root) => {}
+                Runs::Maybe | Runs::Unknown | Runs::Guard(_) => s = s.join(self.expr(a, s)),
+                Runs::BeforePanic => failing = Some(self.expr(a, failing.unwrap_or(s))),
+            }
+        }
+        if panics { State::Never } else { s }
+    }
+
+    /// Does `e`, from `start`, end in `want` on every path, its own
+    /// `return`s included? For the body of a closure called on the spot.
+    fn expr_ends_in(&self, e: &Expr, start: State, want: State) -> bool {
+        let end = self.expr(e, start);
+        let ok = |s: State| s == want || s == State::Never;
+        ok(end) && ok(self.exits.get())
+    }
+
+    fn exit(&self, s: State) {
+        self.exits.set(self.exits.get().join(s));
+    }
+
+    fn shadows(&self, p: &syn::Pat) -> bool {
+        pat_names(p).iter().any(|n| n == self.root)
+    }
+
+    fn stmts(&self, stmts: &[Stmt], mut s: State) -> State {
+        for st in stmts {
+            s = match st {
+                Stmt::Expr(e, _) => self.expr(e, s),
+                Stmt::Macro(m) => self.mac(&m.mac, s),
+                Stmt::Local(l) => match &l.init {
+                    Some(i) => {
+                        let s = self.expr(&i.expr, s);
+                        // `let .. else { return; }`: the else leaves with this state.
+                        if let Some((_, other)) = &i.diverge {
+                            self.expr(other, s);
+                        }
+                        s
+                    }
+                    None => s,
+                },
+                _ => s,
+            };
+            if binds(st, self.root) {
+                break;
+            }
+        }
+        s
+    }
+
+    fn block(&self, b: &Block, s: State) -> State {
+        self.stmts(&b.stmts, s)
+    }
+
+    /// A loop body may run any number of times. Each check sees the entry
+    /// state joined with every way back round (the body's end and its
+    /// `continue`s), and a `while` condition runs at every check, the last,
+    /// failing one included. Repeated until that settles. After the loop comes
+    /// that failed check, unless nothing ends it but `break` (`loop`), plus
+    /// every `break`. A body whose pattern shadows `root` writes someone else's.
+    fn looped(
+        &self,
+        body: &Block,
+        s: State,
+        label: Option<&syn::Label>,
+        cond: Option<&Expr>,
+        shadowed: bool,
+        endless: bool,
+    ) -> State {
+        let check = |h: State| cond.map_or(h, |c| self.expr(c, h));
+        let mut head = s;
+        let mut breaks = State::Never;
+        for _ in 0..4 {
+            let entered = check(head);
+            let (end, b, c) = self.target(label, true, || {
+                if shadowed {
+                    entered
+                } else {
+                    self.block(body, entered)
+                }
+            });
+            breaks = breaks.join(b);
+            let next = s.join(end).join(c);
+            if next == head {
+                break;
+            }
+            head = next;
+        }
+        if endless {
+            breaks
+        } else {
+            check(head).join(breaks)
+        }
+    }
+
+    fn expr(&self, e: &Expr, s: State) -> State {
+        match e {
+            Expr::Return(r) => {
+                let s = r.expr.as_ref().map_or(s, |v| self.expr(v, s));
+                self.exit(s);
+                State::Never
+            }
+            Expr::Try(t) => {
+                let s = self.expr(&t.expr, s);
+                self.exit(s);
+                s
+            }
+            Expr::If(i) => {
+                let s = self.expr(&i.cond, s);
+                let then = if let_bindings(&i.cond).params.contains(self.root) {
+                    s
+                } else {
+                    self.block(&i.then_branch, s)
+                };
+                let other = i.else_branch.as_ref().map_or(s, |(_, e)| self.expr(e, s));
+                then.join(other)
+            }
+            Expr::Match(m) => {
+                // Arms are tried in order. A guard runs when its pattern
+                // matches, and when it fails its effects carry on to the arms
+                // after it.
+                let mut tried = self.expr(&m.expr, s);
+                let mut out = State::Never;
+                for a in &m.arms {
+                    let (pat, guard) = match &a.pat {
+                        syn::Pat::Guard(g) => (&*g.pat, Some(&*g.guard)),
+                        p => (p, None),
+                    };
+                    // A pattern binding the name shadows it in the guard too.
+                    if self.shadows(pat) {
+                        out = out.join(tried);
+                        continue;
+                    }
+                    let entered = guard.map_or(tried, |g| self.expr(g, tried));
+                    let body = self.expr(&a.body, entered);
+                    out = out.join(body);
+                    tried = tried.join(entered);
+                }
+                if m.arms.is_empty() { tried } else { out }
+            }
+            // A labelled block ends normally or at a `break 'label`.
+            Expr::Block(b) if b.label.is_some() => {
+                let (end, breaks, _) =
+                    self.target(b.label.as_ref(), false, || self.block(&b.block, s));
+                end.join(breaks)
+            }
+            Expr::Block(b) => self.block(&b.block, s),
+            Expr::Unsafe(u) => self.block(&u.block, s),
+            Expr::ForLoop(f) => {
+                let s = self.expr(&f.expr, s);
+                self.looped(
+                    &f.body,
+                    s,
+                    f.label.as_ref(),
+                    None,
+                    self.shadows(&f.pat),
+                    false,
+                )
+            }
+            Expr::While(w) => {
+                let shadowed = let_bindings(&w.cond).params.contains(self.root);
+                self.looped(&w.body, s, w.label.as_ref(), Some(&w.cond), shadowed, false)
+            }
+            Expr::Loop(l) => self.looped(&l.body, s, l.label.as_ref(), None, false, true),
+            Expr::Break(b) => {
+                let s = b.expr.as_ref().map_or(s, |v| self.expr(v, s));
+                self.jump(b.label.as_ref(), s, true);
+                State::Never
+            }
+            Expr::Continue(c) => {
+                self.jump(c.label.as_ref(), s, false);
+                State::Never
+            }
+            // Run on the spot: its `return`s leave only the closure.
+            Expr::Call(c) if called_closure(c).is_some() => {
+                let body = called_closure(c).map(|cl| &*cl.body);
+                let outer = self.exits.replace(State::Never);
+                let end = body.map_or(s, |b| self.expr(b, s));
+                let returned = self.exits.replace(outer);
+                end.join(returned)
+            }
+            Expr::Macro(m) => self.mac(&m.mac, s),
+            Expr::Closure(_) | Expr::Async(_) => s,
+            _ => {
+                let after =
+                    match write_of(e, self.owner, self.helpers).filter(|w| w.key == self.key) {
+                        Some(w) if w.sure => {
+                            if w.on {
+                                State::Set
+                            } else {
+                                State::Undone
+                            }
+                        }
+                        // A helper that may skip its undo.
+                        Some(w) if !w.on => s.join(State::Undone),
+                        Some(_) => s,
+                        None => {
+                            // A write buried where the order isn't followed, such
+                            // as a call's argument: the state is no longer known.
+                            let found = |on| {
+                                let mut r = Rewrites {
+                                    key: self.key,
+                                    on,
+                                    owner: self.owner,
+                                    helpers: self.helpers,
+                                    found: false,
+                                };
+                                r.visit_expr(e);
+                                r.found
+                            };
+                            if found(true) || found(false) {
+                                State::Either
+                            } else {
+                                s
+                            }
+                        }
+                    };
+                // A `?` or `return` buried inside leaves somewhere in between.
+                let mut inner = Exits {
+                    key: "",
+                    root: "",
+                    owner: self.owner,
+                    helpers: self.helpers,
+                    shadow: 0,
+                    out: vec![],
+                };
+                inner.visit_expr(e);
+                if !inner.out.is_empty() {
+                    self.exit(s.join(after));
+                }
+                after
+            }
+        }
+    }
+}
+
+/// Finds a write of `key` to `on` anywhere in what it visits, closures aside.
+struct Rewrites<'f> {
+    key: &'f str,
+    on: bool,
+    owner: Option<&'f str>,
+    helpers: &'f Helpers,
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for Rewrites<'_> {
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+    // Closures and async blocks run when called or polled, which needn't happen.
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+
+    fn visit_expr(&mut self, e: &'ast Expr) {
+        if write_of(e, self.owner, self.helpers)
+            .is_some_and(|w| w.key == self.key && w.on == self.on)
+        {
+            self.found = true;
+        }
+        visit::visit_expr(self, e);
+    }
+}
+
+/// Helpers across a crate's files, given as (file module, collector). Each
+/// pass lets helpers see the ones the last pass found, so
+/// `fn start(&self) { self.mark() }` follows `mark`. A helper found twice
+/// in one module with different writes, as `cfg` twins can give, is dropped
+/// rather than guessed.
+fn crate_helpers(files: &[(&str, &Collector)], root: &str) -> Helpers {
+    let mut found = Helpers::default();
+    for (module, c) in files {
+        for f in &c.out {
+            if let Some(ty) = f.owner.as_deref() {
+                let at = type_module(c, module, &f.path, root);
+                let key = (ty.to_string(), f.sig.ident.to_string());
+                found.defined.entry(key).or_default().insert(at);
+            }
+        }
+    }
+    for _ in 0..4 {
+        let (mut next, mut clash) = (HashMap::new(), HashSet::new());
+        for (module, c) in files {
+            for f in &c.out {
+                let (Some(ty), Some(block)) = (f.owner.as_deref(), f.block) else {
+                    continue;
+                };
+                let at = type_module(c, module, &f.path, root);
+                let Some(w) = helper_write(block, &owner_key(&at, ty), &found) else {
+                    continue;
+                };
+                let key = (at, ty.to_string(), f.sig.ident.to_string());
+                match next.get(&key) {
+                    Some(old) if Write::differs(old, &w) => {
+                        clash.insert(key);
+                    }
+                    _ => {
+                        next.insert(key, w);
+                    }
+                }
+            }
+        }
+        for k in clash {
+            next.remove(&k);
+        }
+        let settled = next.len() == found.writes.len();
+        found.writes = next;
+        if settled {
+            break;
+        }
+    }
+    found
+}
+
+impl Write {
+    fn differs(a: &Write, b: &Write) -> bool {
+        a.key != b.key || a.on != b.on || a.sure != b.sure
+    }
+}
+
+/// Does `s` undo `key`: itself, or in every branch of an `if`/`else` or
+/// `match` (`Ok(_) => { reset(); .. } Err(e) => { reset(); .. }`)? A branch
+/// that shadows `root` before resetting it resets a different binding.
+fn undoes(s: &Stmt, key: &str, root: &str, owner: Option<&str>, helpers: &Helpers) -> bool {
+    match s {
+        Stmt::Expr(e, _) => expr_undoes(e, key, root, owner, helpers),
+        Stmt::Local(l) => l
+            .init
+            .as_ref()
+            .is_some_and(|i| expr_undoes(&i.expr, key, root, owner, helpers)),
+        _ => false,
+    }
+}
+
+/// Does this statement bind `root` anew, shadowing it for what follows?
+/// Does `s` give `root` a new value: `let root = ..` or `root = ..;`?
+fn binds(s: &Stmt, root: &str) -> bool {
+    match s {
+        Stmt::Local(l) => pat_names(&l.pat).iter().any(|n| n == root),
+        Stmt::Expr(Expr::Assign(a), _) => assigned_name(&a.left).is_some_and(|n| n == root),
+        _ => false,
+    }
+}
+
+/// `name` in `name = ..`, when the whole binding is replaced.
+fn assigned_name(left: &Expr) -> Option<String> {
+    match left {
+        Expr::Path(p) if p.qself.is_none() => p.path.get_ident().map(|i| i.to_string()),
+        Expr::Paren(p) => assigned_name(&p.expr),
+        _ => None,
+    }
+}
+
+/// Can `s` leave the closure it is in early: a `return` or `?` outside
+/// any closure or async block nested in it?
+fn leaves_early(s: &Stmt) -> bool {
+    struct Leaves(bool);
+    impl<'ast> Visit<'ast> for Leaves {
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_expr_return(&mut self, _: &'ast syn::ExprReturn) {
+            self.0 = true;
+        }
+        fn visit_expr_try(&mut self, _: &'ast syn::ExprTry) {
+            self.0 = true;
+        }
+        // An unknown macro may hide either.
+        fn visit_macro(&mut self, m: &'ast syn::Macro) {
+            let t = m.tokens.to_string();
+            self.0 |= t.contains("return") || t.contains('?');
+        }
+    }
+    let mut l = Leaves(false);
+    l.visit_stmt(s);
+    l.0
+}
+
+/// Names `e` assigns to anywhere inside it, and whether inside a loop,
+/// where the assignment also reaches the statements before it.
+fn assignments(s: &Stmt) -> Vec<(String, bool)> {
+    /// Found names, loop depth, and names bound inside `s` so far, which
+    /// an assignment there means instead of the outer one.
+    struct Assigns(Vec<(String, bool)>, usize, Vec<HashSet<String>>);
+    impl Assigns {
+        fn within(&mut self, names: Vec<String>, f: impl FnOnce(&mut Self)) {
+            self.2.push(names.into_iter().collect());
+            f(self);
+            self.2.pop();
+        }
+    }
+    impl<'ast> Visit<'ast> for Assigns {
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+        fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+            if let Some(n) = assigned_name(&a.left)
+                && !self.2.iter().any(|b| b.contains(&n))
+            {
+                self.0.push((n, self.1 > 0));
+            }
+            visit::visit_expr_assign(self, a);
+        }
+        fn visit_block(&mut self, b: &'ast Block) {
+            self.within(vec![], |me| {
+                for s in &b.stmts {
+                    me.visit_stmt(s);
+                    if let Stmt::Local(l) = s
+                        && let Some(top) = me.2.last_mut()
+                    {
+                        top.extend(pat_names(&l.pat));
+                    }
+                }
+            });
+        }
+        fn visit_arm(&mut self, a: &'ast syn::Arm) {
+            self.within(pat_names(&a.pat), |me| visit::visit_arm(me, a));
+        }
+        fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
+            self.1 += 1;
+            visit::visit_expr_loop(self, l);
+            self.1 -= 1;
+        }
+        fn visit_expr_while(&mut self, w: &'ast syn::ExprWhile) {
+            self.1 += 1;
+            self.within(let_bindings(&w.cond).params.into_iter().collect(), |me| {
+                visit::visit_expr_while(me, w)
+            });
+            self.1 -= 1;
+        }
+        fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+            self.visit_expr(&i.cond);
+            self.within(let_bindings(&i.cond).params.into_iter().collect(), |me| {
+                me.visit_block(&i.then_branch)
+            });
+            if let Some((_, e)) = &i.else_branch {
+                self.visit_expr(e);
+            }
+        }
+        fn visit_expr_for_loop(&mut self, f: &'ast syn::ExprForLoop) {
+            self.visit_expr(&f.expr);
+            self.1 += 1;
+            self.within(pat_names(&f.pat), |me| me.visit_block(&f.body));
+            self.1 -= 1;
+        }
+        // A closure or async block may never run; one called on the spot does.
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+            if let Some(cl) = called_closure(c) {
+                let params = cl.inputs.iter().flat_map(pat_names).collect();
+                self.within(params, |me| me.visit_expr(&cl.body));
+            }
+            visit::visit_expr_call(self, c);
+        }
+    }
+    let mut a = Assigns(vec![], 0, vec![]);
+    a.visit_stmt(s);
+    a.0
+}
+
+fn expr_undoes(e: &Expr, key: &str, root: &str, owner: Option<&str>, helpers: &Helpers) -> bool {
+    if write_of(e, owner, helpers).is_some_and(|w| w.key == key && !w.on && w.sure) {
+        return true;
+    }
+    // Undone, and still undone when the block ends on every path:
+    // `{ reset(); set(); Err(E) }` isn't, `{ reset(); set(); reset(); Err(E) }` is.
+    let block = |b: &Block| {
+        for (i, s) in b.stmts.iter().enumerate() {
+            if undoes(s, key, root, owner, helpers) {
+                let track = Track::new(key, root, owner, helpers);
+                return track.ends_in(&b.stmts[i + 1..], State::Undone, State::Undone);
+            }
+            if binds(s, root) {
+                return false;
+            }
+        }
+        false
+    };
+    let shadows = |p: &syn::Pat| pat_names(p).iter().any(|n| n == root);
+    match e {
+        Expr::If(i) => {
+            !let_bindings(&i.cond).params.contains(root)
+                && block(&i.then_branch)
+                && i.else_branch
+                    .as_ref()
+                    .is_some_and(|(_, e)| expr_undoes(e, key, root, owner, helpers))
+        }
+        Expr::Match(m) => {
+            !m.arms.is_empty()
+                && m.arms
+                    .iter()
+                    .all(|a| !shadows(&a.pat) && expr_undoes(&a.body, key, root, owner, helpers))
+        }
+        Expr::Block(b) => block(&b.block),
+        Expr::Unsafe(u) => block(&u.block),
+        Expr::Call(c) => {
+            // Every path through it, its own `return`s included, must undo.
+            called_closure(c).is_some_and(|cl| {
+                Track::new(key, root, owner, helpers).expr_ends_in(
+                    &cl.body,
+                    State::Set,
+                    State::Undone,
+                )
+            })
+        }
+        _ => false,
+    }
+}
+
+/// `?` and `return` that leave the fn before `key` is undone. A block stops
+/// counting at its own undo, since what follows runs with it done. Where a
+/// binding shadows `root`, writes to that name aren't the undo.
+struct Exits<'f> {
+    key: &'f str,
+    root: &'f str,
+    owner: Option<&'f str>,
+    helpers: &'f Helpers,
+    /// Bindings of `root` around the code being visited.
+    shadow: usize,
+    /// (what exits, first line, last line)
+    out: Vec<(String, usize, usize)>,
+}
+
+impl Exits<'_> {
+    /// What runs before a write statement's write takes effect: its
+    /// receiver and arguments, in `x.store(..)` or `let old = x.swap(..)`.
+    fn visit_write(&mut self, s: &Stmt) {
+        match s {
+            Stmt::Expr(e, _) => self.visit_expr(write_expr(e)),
+            Stmt::Local(l) => {
+                if let Some(i) = &l.init {
+                    self.visit_expr(write_expr(&i.expr));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// When `s` undoes the key, visits what runs before the undo takes
+    /// effect and says so: a direct write's receiver and arguments
+    /// (`store(false, ordering()?)`), or each branch up to its own undo.
+    fn undo_at(&mut self, s: &Stmt) -> bool {
+        if self.shadow > 0 {
+            return false;
+        }
+        if stmt_write(s, self.owner, self.helpers)
+            .is_some_and(|w| w.key == self.key && !w.on && w.sure)
+        {
+            self.visit_write(s);
+            return true;
+        }
+        if undoes(s, self.key, self.root, self.owner, self.helpers) {
+            self.visit_stmt(s);
+            return true;
+        }
+        false
+    }
+
+    /// Visits `f` with `root` shadowed when `pat_binds`.
+    fn shadowed(&mut self, pat_binds: bool, f: impl FnOnce(&mut Self)) {
+        let n = usize::from(pat_binds);
+        self.shadow += n;
+        f(self);
+        self.shadow -= n;
+    }
+}
+
+/// The write inside `e` as `write_of` finds it, without the `if` body,
+/// which runs after it.
+fn write_expr(e: &Expr) -> &Expr {
+    match e {
+        Expr::If(i) => write_expr(&i.cond),
+        Expr::Unary(u) => write_expr(&u.expr),
+        Expr::Paren(p) => write_expr(&p.expr),
+        Expr::Unsafe(syn::ExprUnsafe { block, .. }) | Expr::Block(syn::ExprBlock { block, .. }) => {
+            match &block.stmts[..] {
+                [Stmt::Expr(inner, _)] => write_expr(inner),
+                _ => e,
+            }
+        }
+        _ => e,
+    }
+}
+
+impl<'ast> Visit<'ast> for Exits<'_> {
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+    fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+    fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+
+    // `format!("{}", f()?)`: a `?` in a macro's arguments leaves too.
+    fn visit_macro(&mut self, m: &'ast syn::Macro) {
+        // A `?` that may run can leave: a guard, an `assert!` message. One in
+        // a macro of unknown expansion may never be evaluated, so it isn't
+        // counted as certain.
+        if let Some((args, _)) = macro_run(m) {
+            for (e, runs) in &args {
+                match runs {
+                    Runs::Unknown => {}
+                    Runs::Guard(names) => {
+                        let binds = names.iter().any(|n| n == self.root);
+                        self.shadowed(binds, |s| s.visit_expr(e));
+                    }
+                    _ => self.visit_expr(e),
+                }
+            }
+        }
+    }
+
+    fn visit_block(&mut self, b: &'ast Block) {
+        let outer = self.shadow;
+        for s in &b.stmts {
+            if self.undo_at(s) {
+                break;
+            }
+            self.visit_stmt(s);
+            if binds(s, self.root) {
+                self.shadow += 1; // the rest of this block sees the new binding
+            }
+        }
+        self.shadow = outer;
+    }
+
+    fn visit_arm(&mut self, a: &'ast syn::Arm) {
+        let binds = pat_names(&a.pat).iter().any(|n| n == self.root);
+        self.shadowed(binds, |s| visit::visit_arm(s, a));
+    }
+
+    fn visit_expr_for_loop(&mut self, f: &'ast syn::ExprForLoop) {
+        self.visit_expr(&f.expr);
+        let binds = pat_names(&f.pat).iter().any(|n| n == self.root);
+        self.shadowed(binds, |s| s.visit_block(&f.body));
+    }
+
+    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+        self.visit_expr(&i.cond);
+        let binds = let_bindings(&i.cond).params.contains(self.root);
+        self.shadowed(binds, |s| s.visit_block(&i.then_branch));
+        if let Some((_, e)) = &i.else_branch {
+            self.visit_expr(e);
+        }
+    }
+
+    fn visit_expr_while(&mut self, w: &'ast syn::ExprWhile) {
+        self.visit_expr(&w.cond);
+        let binds = let_bindings(&w.cond).params.contains(self.root);
+        self.shadowed(binds, |s| s.visit_block(&w.body));
+    }
+
+    fn visit_expr_try(&mut self, t: &'ast syn::ExprTry) {
+        // `{ self.busy.set(false); work() }?` undoes it before the `?` can leave.
+        if self.shadow == 0 && expr_undoes(&t.expr, self.key, self.root, self.owner, self.helpers) {
+            self.visit_expr(&t.expr);
+            return;
+        }
+        let what = format!("`?` on `{}`", step_label(&t.expr).1);
+        self.out.push((what, line(t), t.span().end().line));
+        visit::visit_expr_try(self, t);
+    }
+
+    fn visit_expr_return(&mut self, r: &'ast syn::ExprReturn) {
+        // `return { self.busy.set(false); Err(E) }` undoes it before leaving:
+        // only exits inside the value, ahead of that undo, count.
+        if let Some(e) = &r.expr
+            && self.shadow == 0
+            && expr_undoes(e, self.key, self.root, self.owner, self.helpers)
+        {
+            self.visit_expr(e);
+            return;
+        }
+        self.out
+            .push(("`return`".into(), line(r), r.span().end().line));
+        visit::visit_expr_return(self, r);
+    }
+}
+
+/// A block's bindings so far. An owned `let` dies with any exit, so what's
+/// left in it doesn't matter. A reference (`let b = &self.busy;`) points at
+/// state that outlives the fn, so it stands for what it points at, and so
+/// does a clone for a shared handle's writes (`let f = self.flag.clone();`).
+/// Closure, `for`, `match` and `if let` bindings act like parameters: they
+/// may point anywhere, and they shadow outer names.
+#[derive(Default, Clone)]
+struct LetScope {
+    owned: HashSet<String>,
+    /// `b` -> `self` for `let b = &self.busy;`
+    refs: HashMap<String, String>,
+    /// `f` -> `self` for `let f = self.flag.clone();`
+    clones: HashMap<String, String>,
+    params: HashSet<String>,
+    /// `b` -> what each branch gave, for `let b = if c { x } else { y };`
+    anys: HashMap<String, Vec<Bound>>,
+    /// Names reassigned on some paths only, so what they point at depends
+    /// on the path: `if c { busy = &self.busy; }`.
+    unsure: HashSet<String>,
+}
+
+fn pat_names(p: &syn::Pat) -> Vec<String> {
+    let mut at = PatAt(vec![]);
+    at.visit_pat(p);
+    at.0.into_iter().map(|(n, _)| n).collect()
+}
+
+/// How a name is bound in a `LetScope`.
+#[derive(Clone, PartialEq)]
+enum Bound {
+    Owned,
+    Ref(String),
+    Clone(String),
+    Param,
+    /// One of these, by path: `if c { a } else { &local }`.
+    Any(Vec<Bound>),
+}
+
+/// `x.clone()`, `Arc::clone(&x)` or `Rc::clone(&x)`: what's cloned, and
+/// whether it's certainly a reference count, sharing all of its state, as
+/// `Rc::clone` spells out. `x.clone()` may copy the value instead.
+fn cloned(e: &Expr) -> Option<(&Expr, bool)> {
+    match e {
+        Expr::MethodCall(m) if m.method == "clone" && m.args.is_empty() => {
+            Some((&m.receiver, false))
+        }
+        Expr::Call(c) if c.args.len() == 1 => match &*c.func {
+            Expr::Path(p)
+                if p.path.segments.len() >= 2
+                    && p.path.segments.last().is_some_and(|s| s.ident == "clone")
+                    && ["Arc", "Rc"]
+                        .iter()
+                        .any(|t| p.path.segments[p.path.segments.len() - 2].ident == t) =>
+            {
+                c.args.first().map(|a| (a, true))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+impl LetScope {
+    fn forget(&mut self, n: &str) {
+        self.owned.remove(n);
+        self.refs.remove(n);
+        self.clones.remove(n);
+        self.params.remove(n);
+        self.anys.remove(n);
+        self.unsure.remove(n);
+    }
+
+    /// What `name` is in this scope, if it's bound here.
+    fn kind(&self, name: &str) -> Option<Bound> {
+        if self.owned.contains(name) {
+            Some(Bound::Owned)
+        } else if let Some(t) = self.refs.get(name) {
+            Some(Bound::Ref(t.clone()))
+        } else if let Some(t) = self.clones.get(name) {
+            Some(Bound::Clone(t.clone()))
+        } else if let Some(bs) = self.anys.get(name) {
+            Some(Bound::Any(bs.clone()))
+        } else {
+            self.params.contains(name).then_some(Bound::Param)
+        }
+    }
+
+    fn bind(&mut self, l: &syn::Local, holds: Calls) {
+        let init = l.init.as_ref().map(|i| &*i.expr);
+        // `busy`, `busy: &Cell<bool>` or `ref busy`: one name for the whole value.
+        let mut one = &l.pat;
+        while let syn::Pat::Type(t) = one {
+            one = &t.pat;
+        }
+        let (single, by_ref) = match one {
+            syn::Pat::Ident(i) if i.subpat.is_none() => (true, i.by_ref.is_some()),
+            _ => (false, false),
+        };
+        // `let busy: &Cell<bool> = pick(a, b);`: a reference to somewhere.
+        let reference = matches!(&l.pat, syn::Pat::Type(t)
+            if ownership(&t.ty, &HashSet::new()) == Ownership::Shared);
+        let (bound, unsure) = self.bound_of(init, single, by_ref, reference, holds);
+        for n in pat_names(&l.pat) {
+            self.set(n.clone(), &bound);
+            if unsure {
+                self.unsure.insert(n);
+            }
+        }
+    }
+
+    /// `name = value;` on every path from here: `name` now stands for
+    /// what `value` does.
+    fn assign(&mut self, name: &str, value: &Expr, holds: Calls) {
+        let (bound, unsure) = self.bound_of(Some(value), true, false, false, holds);
+        self.set(name.to_string(), &bound);
+        if unsure {
+            self.unsure.insert(name.to_string());
+        }
+    }
+
+    fn set(&mut self, n: String, bound: &Bound) {
+        self.forget(&n);
+        match bound {
+            Bound::Owned => {
+                self.owned.insert(n);
+            }
+            Bound::Ref(t) => {
+                self.refs.insert(n, t.clone());
+            }
+            Bound::Clone(t) => {
+                self.clones.insert(n, t.clone());
+            }
+            Bound::Param => {
+                self.params.insert(n);
+            }
+            Bound::Any(bs) => {
+                self.anys.insert(n, bs.clone());
+            }
+        }
+    }
+
+    /// What a single name, or a `ref` one, bound to `init` stands for, and
+    /// whether that depends on the path, as for a copy of an unsure name.
+    /// `reference`: the binding is declared a reference or handle, so a value
+    /// this can't follow points somewhere unknown rather than being its own.
+    fn bound_of(
+        &self,
+        init: Option<&Expr>,
+        single: bool,
+        by_ref: bool,
+        reference: bool,
+        holds: Calls,
+    ) -> (Bound, bool) {
+        let unsure = std::cell::Cell::new(false);
+        // Resolved against the bindings before this one, which it may shadow:
+        // `let busy = &busy;` points at the old `busy`. Targets left in
+        // `refs` and `clones` are bound in an outer scope, or "" for a
+        // parameter, which outlives the fn.
+        let via = |target: String, clone: bool| {
+            unsure.set(self.unsure.contains(&target));
+            match self.kind(&target) {
+                Some(Bound::Owned) => Bound::Owned,
+                Some(Bound::Ref(t)) if clone => Bound::Clone(t),
+                Some(Bound::Ref(t)) => Bound::Ref(t),
+                Some(Bound::Clone(t)) => Bound::Clone(t),
+                Some(Bound::Param) if clone => Bound::Clone(String::new()),
+                Some(Bound::Param) => Bound::Ref(String::new()),
+                None if clone => Bound::Clone(target),
+                None => Bound::Ref(target),
+                // A copy is one of the same; a clone of a reference is a clone.
+                Some(Bound::Any(bs)) if clone => Bound::Any(
+                    bs.into_iter()
+                        .map(|b| match b {
+                            Bound::Ref(t) => Bound::Clone(t),
+                            Bound::Param => Bound::Clone(String::new()),
+                            b => b,
+                        })
+                        .collect(),
+                ),
+                Some(Bound::Any(bs)) => Bound::Any(bs),
+            }
+        };
+        let bound = match init {
+            // `let ref busy = self.busy;` borrows the place itself.
+            Some(e) if single && by_ref => via(root_name(e), false),
+            Some(Expr::Reference(r)) if single => via(root_name(&r.expr), false),
+            // `let busy = shared;` moves or copies a binding: a reference stays
+            // one, and a value moved keeps its home: an owned parameter or a
+            // const's copy is local, as their outermost scopes say.
+            Some(Expr::Path(p)) if single && p.qself.is_none() && p.path.get_ident().is_some() => {
+                via(p.path.segments[0].ident.to_string(), false)
+            }
+            Some(e) if single && cloned(e).is_some() => match cloned(e) {
+                // `Rc::clone(&x)` shares `x` outright, `Cell`s and all.
+                Some((from, true)) => via(root_name(from), false),
+                Some((from, false)) => via(root_name(from), true),
+                None => Bound::Owned,
+            },
+            // `if c { a } else { b }` or a `match`: what every branch gives,
+            // when they agree; otherwise it depends on the path.
+            Some(e) if single && matches!(e, Expr::If(_) | Expr::Match(_) | Expr::Block(_)) => {
+                let mut tails = vec![];
+                branch_values(e, &HashSet::new(), &mut tails);
+                let each: Vec<(Bound, bool)> = tails
+                    .iter()
+                    .map(|(t, inner)| {
+                        // A name bound on the way, shadowing any outer one: could be anything.
+                        let named = match t {
+                            Expr::Reference(r) => root_name(&r.expr),
+                            t => {
+                                cloned(t).map_or_else(|| root_name(t), |(from, _)| root_name(from))
+                            }
+                        };
+                        if inner.contains(&named) {
+                            (Bound::Param, true)
+                        } else {
+                            self.bound_of(Some(t), true, false, reference, holds)
+                        }
+                    })
+                    .collect();
+                unsure.set(each.iter().any(|(_, u)| *u));
+                join(each) // [] when every branch leaves
+            }
+            // `get()?` or `get().await`: what the call gives.
+            Some(
+                Expr::Try(syn::ExprTry { expr, .. })
+                | Expr::Await(syn::ExprAwait { base: expr, .. }),
+            ) if single => {
+                return self.bound_of(Some(expr), true, false, reference, holds);
+            }
+            // A call: what its declared return type holds, when the crate
+            // declares it; a standard wrapper holds what it's given and a
+            // standard owning type's constructor builds its own. Anything else
+            // may point anywhere.
+            Some(e)
+                if single
+                    && parts(e).is_empty()
+                    && let Some((callee, qual, args)) = call_of(e) =>
+            {
+                let each: Vec<(Bound, bool)> = (args.iter())
+                    .filter(|a| !matches!(a, Expr::Lit(_)))
+                    .map(|a| self.bound_of(Some(a), true, false, false, holds))
+                    .collect();
+                // `Vec::with_capacity(n)`, `AtomicBool::new(false)`: a standard owning type's.
+                let owner = callee.owner.as_deref();
+                let std = owner.is_some_and(|o| {
+                    syn::parse_str::<Type>(o)
+                        .is_ok_and(|t| ownership(&t, &HashSet::new()) == Ownership::Owned)
+                });
+                let wraps = owner.is_some_and(|o| WRAPPERS.contains(&o)) && callee.name == "new";
+                let declared = holds(&callee, &qual);
+                match declared {
+                    Some(Ownership::Owned) => Bound::Owned,
+                    Some(Ownership::Shared) => Bound::Param,
+                    _ if declared.is_none() && (wraps || std) => {
+                        // Standard wrappers, known by name.
+                        unsure.set(
+                            each.iter().any(|(_, u)| *u)
+                                || (!wraps && each.iter().any(|(b, _)| *b != Bound::Owned)),
+                        );
+                        join(each)
+                    }
+                    _ => {
+                        unsure.set(true);
+                        Bound::Param
+                    }
+                }
+            }
+            // `(&self.busy, 0)` or `Wrap { busy: flag.clone() }`: reaches what its
+            // parts reach. Which part is touched later isn't followed, so a mix
+            // of local and shared parts may be either.
+            Some(e) if single && !parts(e).is_empty() => {
+                let each: Vec<(Bound, bool)> = parts(e)
+                    .into_iter()
+                    .filter(|p| !matches!(p, Expr::Lit(_)))
+                    .map(|p| self.bound_of(Some(p), true, false, false, holds))
+                    .collect();
+                unsure.set(each.iter().any(|(_, u)| *u));
+                join(each)
+            }
+            _ if reference => {
+                unsure.set(true);
+                Bound::Param
+            }
+            _ => Bound::Owned,
+        };
+        (bound, unsure.get())
+    }
+
+    fn params(p: &syn::Pat) -> Self {
+        LetScope {
+            params: pat_names(p).into_iter().collect(),
+            ..LetScope::default()
+        }
+    }
+}
+
+/// Standard types whose `new` keeps its argument inside, reachable as before.
+const WRAPPERS: &[&str] = &[
+    "Box",
+    "Rc",
+    "Arc",
+    "Cell",
+    "RefCell",
+    "OnceCell",
+    "UnsafeCell",
+    "Mutex",
+    "RwLock",
+    "Pin",
+    "ManuallyDrop",
+];
+
+/// A call's callee (`Type` or `module` in `Type::f()`, `Self` for
+/// `self.f()`) and arguments.
+fn call_of(e: &Expr) -> Option<(Callee, Vec<String>, &Punctuated<Expr, Token![,]>)> {
+    match e {
+        Expr::Call(c) => {
+            let s: Vec<String> = match &*c.func {
+                Expr::Path(p) => (p.path.segments.iter())
+                    .map(|s| s.ident.to_string())
+                    .collect(),
+                _ => vec![],
+            };
+            let owner = s.len().checked_sub(2).map(|i| s[i].clone());
+            let name = s.last().cloned().unwrap_or_default();
+            let qual = s[..s.len().saturating_sub(1)].to_vec();
+            Some((
+                Callee {
+                    owner,
+                    name,
+                    method: false,
+                },
+                qual,
+                &c.args,
+            ))
+        }
+        Expr::MethodCall(m) => {
+            let owner = is_self(&m.receiver).then(|| "Self".to_string());
+            let name = m.method.to_string();
+            Some((
+                Callee {
+                    owner,
+                    name,
+                    method: true,
+                },
+                vec![],
+                &m.args,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// One bound for several possible values: theirs when they agree, or each
+/// resolved on its own (see `place`); owned when there are none.
+fn join(each: Vec<(Bound, bool)>) -> Bound {
+    match &each[..] {
+        [] => Bound::Owned,
+        [(first, _), rest @ ..] if rest.iter().all(|(b, _)| b == first) => first.clone(),
+        _ => Bound::Any(each.into_iter().map(|(b, _)| b).collect()),
+    }
+}
+
+/// The parts a tuple, array, struct literal or tuple-struct constructor
+/// (`Wrap(x)`, by its capitalised name) is built from; none for anything else.
+fn parts(e: &Expr) -> Vec<&Expr> {
+    match e {
+        Expr::Tuple(t) => t.elems.iter().collect(),
+        Expr::Array(a) => a.elems.iter().collect(),
+        Expr::Repeat(r) => vec![&*r.expr], // `[shared; 2]`: every slot is the one value
+        Expr::Struct(s) => s
+            .fields
+            .iter()
+            .map(|f| &f.expr)
+            .chain(s.rest.as_deref())
+            .collect(),
+        Expr::Call(c) => match &*c.func {
+            Expr::Path(p)
+                if p.path.segments.last().is_some_and(|s| {
+                    s.ident
+                        .to_string()
+                        .starts_with(|c: char| c.is_ascii_uppercase())
+                }) =>
+            {
+                c.args.iter().collect()
+            }
+            _ => vec![],
+        },
+        Expr::Paren(p) => parts(&p.expr),
+        _ => vec![],
+    }
+}
+
+/// The values an `if`, `match` or block can end with, through nested
+/// ones, each with the names bound on its way there (by `let`, arm or
+/// `if let`), which the scope outside can't resolve. A branch that leaves
+/// (`return`, `break`, `panic!`) gives none.
+fn branch_values<'e>(
+    e: &'e Expr,
+    inner: &HashSet<String>,
+    out: &mut Vec<(&'e Expr, HashSet<String>)>,
+) {
+    let block = |b: &'e Block, inner: &HashSet<String>, out: &mut Vec<_>| {
+        let mut inner = inner.clone();
+        for s in &b.stmts {
+            if let Stmt::Local(l) = s {
+                inner.extend(pat_names(&l.pat));
+            }
+        }
+        if let Some(Stmt::Expr(e, None)) = b.stmts.last() {
+            branch_values(e, &inner, out);
+        }
+    };
+    let with = |names: Vec<String>| {
+        let mut more = inner.clone();
+        more.extend(names);
+        more
+    };
+    match e {
+        Expr::If(i) => {
+            let then = with(let_bindings(&i.cond).params.into_iter().collect());
+            block(&i.then_branch, &then, out);
+            if let Some((_, e)) = &i.else_branch {
+                branch_values(e, inner, out);
+            }
+        }
+        Expr::Match(m) => m
+            .arms
+            .iter()
+            .for_each(|a| branch_values(&a.body, &with(pat_names(&a.pat)), out)),
+        Expr::Block(b) => block(&b.block, inner, out),
+        Expr::Paren(p) => branch_values(&p.expr, inner, out),
+        Expr::Return(_) | Expr::Break(_) | Expr::Continue(_) => {}
+        Expr::Macro(m)
+            if m.mac.path.segments.last().is_some_and(|s| {
+                ["panic", "unreachable", "todo", "unimplemented"]
+                    .contains(&s.ident.to_string().as_str())
+            }) => {}
+        e => out.push((e, inner.clone())),
+    }
+}
+
+/// Where the state a name reaches lives.
+#[derive(PartialEq)]
+enum Place {
+    /// Goes away when the fn exits.
+    Local,
+    Outer,
+    /// Depends on the path: the name was reassigned on some paths only.
+    Unsure,
+}
+
+/// Where `root` points, given the scopes visible here, innermost last.
+/// `shared` says the write is one only a shared handle has, so a clone
+/// still reaches the original.
+fn place(scopes: &[LetScope], root: &str, shared: bool) -> Place {
+    let mut root = root.to_string();
+    let mut depth = scopes.len();
+    // Each step moves to an outer scope, so this ends; the bound is a guard.
+    for _ in 0..64 {
+        let Some((i, s)) = scopes[..depth]
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, s)| s.kind(&root).is_some())
+        else {
+            return Place::Outer; // a fn parameter, `self` or a static
+        };
+        if s.unsure.contains(&root) {
+            return Place::Unsure;
+        }
+        let next = match s.kind(&root) {
+            Some(Bound::Any(bs)) => {
+                let each = bs.iter().map(|b| match b {
+                    Bound::Ref(t) => place(&scopes[..i], t, shared),
+                    Bound::Clone(t) if shared => place(&scopes[..i], t, shared),
+                    Bound::Clone(_) | Bound::Owned => Place::Local,
+                    Bound::Param => Place::Outer,
+                    Bound::Any(_) => Place::Unsure,
+                });
+                let each: Vec<Place> = each.collect();
+                return if each.iter().all(|p| *p == Place::Local) {
+                    Place::Local
+                } else if each.iter().all(|p| *p == Place::Outer) {
+                    Place::Outer
+                } else {
+                    Place::Unsure
+                };
+            }
+            Some(Bound::Ref(t)) => t,
+            Some(Bound::Clone(t)) if shared => t,
+            Some(Bound::Clone(_)) => return Place::Local, // a copy of its own
+            Some(Bound::Owned) => return Place::Local,
+            Some(Bound::Param) | None => return Place::Outer,
+        };
+        // `bind` resolved same-scope targets, so what's left is further out.
+        root = next;
+        depth = i;
+    }
+    Place::Outer
+}
+
+/// The names `if let` and `while let` conditions bind, as parameters.
+fn let_bindings(cond: &Expr) -> LetScope {
+    struct Lets(LetScope);
+    impl<'ast> Visit<'ast> for Lets {
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+            self.0.params.extend(pat_names(&l.pat));
+            visit::visit_expr_let(self, l);
+        }
+    }
+    let mut lets = Lets(LetScope::default());
+    lets.visit_expr(cond);
+    lets.0
+}
+
+/// Does `name` appear anywhere in `tokens`, macro arguments included?
+fn mentions(tokens: TokenStream, name: &str) -> bool {
+    tokens.into_iter().any(|t| match t {
+        TokenTree::Ident(i) => i == name,
+        TokenTree::Group(g) => mentions(g.stream(), name),
+        // An inline format argument: `format!("{_e}")`, `"{_e:?}"`.
+        TokenTree::Literal(l) => {
+            let s = l.to_string();
+            s.starts_with('"')
+                && (s.contains(&format!("{{{name}}}")) || s.contains(&format!("{{{name}:")))
+        }
+        _ => false,
+    })
+}
+
+/// A variant's payload as one pattern matches it.
+#[derive(Clone)]
+enum Payload {
+    /// Positional, `..` included; empty for a unit variant.
+    Fields(Vec<syn::Pat>),
+    Named(Vec<(String, syn::Pat)>),
+}
+
+/// `Enum::Variant` patterns, as (path to the enum, variant, payload). `Self`
+/// is the impl's type. Inside a one-segment wrapper like `Err(..)` or
+/// `Some(..)`, the wrapped pattern counts.
+fn named_variants(
+    p: &syn::Pat,
+    owner: Option<&str>,
+    out: &mut Vec<(Vec<String>, String, Payload)>,
+) {
+    let mut path = |path: &syn::Path, payload: Payload| {
+        let mut segs: Vec<_> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if segs.len() >= 2 {
+            let v = segs.pop().unwrap_or_default();
+            if let (Some(last), Some(o)) = (segs.last_mut(), owner)
+                && last == "Self"
+            {
+                *last = o.to_string();
+            }
+            out.push((segs, v, payload));
+        }
+    };
+    match p {
+        syn::Pat::Path(x) => path(&x.path, Payload::Fields(vec![])),
+        syn::Pat::Struct(x) => {
+            let fields = x.fields.iter().map(|f| (text(&f.member), (*f.pat).clone()));
+            path(&x.path, Payload::Named(fields.collect()));
+        }
+        syn::Pat::TupleStruct(x) if x.path.segments.len() == 1 => {
+            x.elems.iter().for_each(|e| named_variants(e, owner, out))
+        }
+        syn::Pat::TupleStruct(x) => {
+            path(&x.path, Payload::Fields(x.elems.iter().cloned().collect()))
+        }
+        syn::Pat::Or(x) => x.cases.iter().for_each(|c| named_variants(c, owner, out)),
+        syn::Pat::Reference(x) => named_variants(&x.pat, owner, out),
+        syn::Pat::Guard(x) => named_variants(&x.pat, owner, out),
+        syn::Pat::Paren(x) => named_variants(&x.pat, owner, out),
+        syn::Pat::Ident(x) => {
+            if let Some((_, sub)) = &x.subpat {
+                named_variants(sub, owner, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A payload pattern, reduced to what coverage needs. `Other` is anything
+/// whose values syntax can't enumerate: an integer, a string, another enum's
+/// variant. It covers nothing beyond itself.
+#[derive(Clone, PartialEq)]
+enum Shape {
+    Any,
+    Ctor(String, Vec<Shape>),
+    Other,
+}
+
+/// The alternatives a pattern of type `ty` stands for, or-patterns spread
+/// out. `Some`, `None`, `Ok` and `Err` are only trusted when `ty` is
+/// `Option` or `Result`: a crate's own enum may have variants of those names.
+fn shapes(p: &syn::Pat, ty: Option<&syn::Type>, own: &[&str]) -> Vec<Shape> {
+    let mut ty = ty;
+    while let Some(
+        syn::Type::Reference(syn::TypeReference { elem, .. })
+        | syn::Type::Paren(syn::TypeParen { elem, .. })
+        | syn::Type::Group(syn::TypeGroup { elem, .. }),
+    ) = ty
+    {
+        ty = Some(elem);
+    }
+    // The type arguments of `ty` when it is `name<..>`.
+    let args = |name: &str| -> Option<Vec<&syn::Type>> {
+        let Some(syn::Type::Path(t)) = ty else {
+            return None;
+        };
+        // The standard type: `std::option::Option`, or a bare `Option` the crate
+        // doesn't declare itself. `custom::Option` is someone else's.
+        let segs: Vec<String> = t
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let module = if name == "Option" { "option" } else { "result" };
+        let std = match &segs[..] {
+            [n] => n == name && !own.contains(&name),
+            [k, m, n] => (k == "std" || k == "core") && m == module && n == name,
+            _ => false,
+        };
+        let seg = t.path.segments.last().filter(|_| std)?;
+        Some(match &seg.arguments {
+            syn::PathArguments::AngleBracketed(a) => a
+                .args
+                .iter()
+                .filter_map(|g| match g {
+                    syn::GenericArgument::Type(t) => Some(t),
+                    _ => None,
+                })
+                .collect(),
+            _ => vec![],
+        })
+    };
+    let wrap = |name: &str, inner: &syn::Pat, ty: Option<&syn::Type>| -> Vec<Shape> {
+        shapes(inner, ty, own)
+            .into_iter()
+            .map(|s| Shape::Ctor(name.to_string(), vec![s]))
+            .collect()
+    };
+    let last = |path: &syn::Path| {
+        path.segments
+            .last()
+            .map(|s| s.ident.to_string())
+            .unwrap_or_default()
+    };
+    let none = || match args("Option") {
+        Some(_) => vec![Shape::Ctor("None".into(), vec![])],
+        None => vec![Shape::Other],
+    };
+    match p {
+        syn::Pat::Wild(_) | syn::Pat::Rest(_) => vec![Shape::Any],
+        syn::Pat::Ident(i) if i.subpat.is_some() => i
+            .subpat
+            .as_ref()
+            .map_or(vec![Shape::Any], |(_, s)| shapes(s, ty, own)),
+        syn::Pat::Ident(i) if i.ident == "None" => none(),
+        syn::Pat::Ident(_) if always_matches(p) => vec![Shape::Any],
+        syn::Pat::Lit(l) => match &l.lit {
+            syn::Lit::Bool(b) => vec![Shape::Ctor(b.value.to_string(), vec![])],
+            _ => vec![Shape::Other],
+        },
+        syn::Pat::Paren(x) => shapes(&x.pat, ty, own),
+        syn::Pat::Reference(x) => shapes(&x.pat, ty, own),
+        syn::Pat::Or(x) => x.cases.iter().flat_map(|c| shapes(c, ty, own)).collect(),
+        syn::Pat::Path(x) if last(&x.path) == "None" => none(),
+        syn::Pat::TupleStruct(x) if x.elems.len() == 1 => {
+            let n = last(&x.path);
+            let inner = match (n.as_str(), args("Option"), args("Result")) {
+                ("Some", Some(a), _) => Some(a.first().copied()),
+                ("Ok", _, Some(a)) => Some(a.first().copied()),
+                ("Err", _, Some(a)) => Some(a.get(1).copied()),
+                _ => None,
+            };
+            inner.map_or(vec![Shape::Other], |t| wrap(&n, &x.elems[0], t))
+        }
+        syn::Pat::Tuple(t) if !t.elems.iter().any(|e| matches!(e, syn::Pat::Rest(_))) => {
+            let tys: Vec<&syn::Type> = match ty {
+                Some(syn::Type::Tuple(tt)) if tt.elems.len() == t.elems.len() => {
+                    tt.elems.iter().collect()
+                }
+                _ => vec![],
+            };
+            let cols: Vec<Vec<Shape>> = t
+                .elems
+                .iter()
+                .enumerate()
+                .map(|(i, e)| shapes(e, tys.get(i).copied(), own))
+                .collect();
+            product(&cols).map_or(vec![Shape::Other], |rows| {
+                rows.into_iter()
+                    .map(|subs| Shape::Ctor("()".into(), subs))
+                    .collect()
+            })
+        }
+        _ => vec![Shape::Other],
+    }
+}
+
+/// Most rows coverage expands patterns into, and most steps it takes; past
+/// either, a variant counts as not covered.
+const COVERAGE_BUDGET: usize = 4096;
+
+/// Every row taking one alternative from each column, or `None` past
+/// `COVERAGE_BUDGET` rows: `(true | false, ..)` over 30 fields is 2^30.
+fn product(cols: &[Vec<Shape>]) -> Option<Vec<Vec<Shape>>> {
+    cols.iter()
+        .try_fold(1usize, |n, c| n.checked_mul(c.len()))
+        .filter(|&n| n <= COVERAGE_BUDGET)?;
+    Some(cols.iter().fold(vec![vec![]], |rows, col| {
+        rows.iter()
+            .flat_map(|r| {
+                col.iter().map(move |s| {
+                    let mut r = r.clone();
+                    r.push(s.clone());
+                    r
+                })
+            })
+            .collect()
+    }))
+}
+
+/// The constructors of the type a constructor belongs to, with their arity,
+/// when syntax knows them all.
+fn signature(name: &str, arity: usize) -> Option<Vec<(&'static str, usize)>> {
+    match name {
+        "true" | "false" => Some(vec![("true", 0), ("false", 0)]),
+        "Some" | "None" => Some(vec![("Some", 1), ("None", 0)]),
+        "Ok" | "Err" => Some(vec![("Ok", 1), ("Err", 1)]),
+        "()" => Some(vec![("()", arity)]),
+        _ => None,
+    }
+}
+
+/// Do these rows of patterns, all the same width, match every value? With all
+/// of a type's constructors present, each must be covered after specialising
+/// on it; otherwise the rows starting with a wildcard must cover the rest.
+fn exhaustive(rows: &[Vec<Shape>], budget: &mut usize) -> bool {
+    let Some(first) = rows.first() else {
+        return false;
+    };
+    // Checking can branch at every column; out of steps counts as not covered.
+    let Some(left) = budget.checked_sub(1) else {
+        return false;
+    };
+    *budget = left;
+    if first.is_empty() {
+        return true;
+    }
+    let seen = |c: &str| {
+        rows.iter()
+            .any(|r| matches!(&r[0], Shape::Ctor(n, _) if n == c))
+    };
+    let sig = rows.iter().find_map(|r| match &r[0] {
+        Shape::Ctor(n, subs) => signature(n, subs.len()),
+        _ => None,
+    });
+    if let Some(sig) = sig.filter(|sig| sig.iter().all(|(c, _)| seen(c))) {
+        return sig.iter().all(|&(c, arity)| {
+            let special: Vec<Vec<Shape>> = rows
+                .iter()
+                .filter_map(|r| {
+                    let head: Vec<Shape> = match &r[0] {
+                        Shape::Ctor(n, subs) if n == c => subs.clone(),
+                        Shape::Any => vec![Shape::Any; arity],
+                        _ => return None,
+                    };
+                    Some(head.into_iter().chain(r[1..].iter().cloned()).collect())
+                })
+                .collect();
+            exhaustive(&special, budget)
+        });
+    }
+    let rest: Vec<Vec<Shape>> = rows
+        .iter()
+        .filter(|r| r[0] == Shape::Any)
+        .map(|r| r[1..].to_vec())
+        .collect();
+    exhaustive(&rest, budget)
+}
+
+/// Do these arms' payloads, together, match every value of their variant,
+/// declared with `fields`? Without the declaration, only a payload that
+/// matches anything counts.
+fn covers(payloads: &[&Payload], fields: Option<&syn::Fields>, own: &[&str]) -> bool {
+    let Some(fields) = fields else {
+        let any = |p: &syn::Pat| shapes(p, None, own) == [Shape::Any];
+        return payloads.iter().any(|p| match p {
+            Payload::Fields(f) => f.iter().all(any),
+            Payload::Named(f) => f.iter().all(|(_, p)| any(p)),
+        });
+    };
+    // Each declared field: its name (`0`, `1`, .. when positional) and type.
+    let decl: Vec<(String, &syn::Type)> = fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            (
+                f.ident.as_ref().map_or(i.to_string(), |n| n.to_string()),
+                &f.ty,
+            )
+        })
+        .collect();
+    let mut rows: Vec<Vec<Shape>> = vec![];
+    for p in payloads {
+        let pats: Vec<Option<&syn::Pat>> = match p {
+            Payload::Named(named) => decl
+                .iter()
+                .map(|(n, _)| named.iter().find(|(f, _)| f == n).map(|(_, p)| p))
+                .collect(),
+            Payload::Fields(elems) => {
+                match elems.iter().position(|e| matches!(e, syn::Pat::Rest(_))) {
+                    // `C(a, .., z)`: the fields `..` skips match anything.
+                    Some(at) => {
+                        let (before, after) = (&elems[..at], &elems[at + 1..]);
+                        let Some(gap) = decl.len().checked_sub(before.len() + after.len()) else {
+                            continue;
+                        };
+                        before
+                            .iter()
+                            .map(Some)
+                            .chain(std::iter::repeat_n(None, gap))
+                            .chain(after.iter().map(Some))
+                            .collect()
+                    }
+                    None if elems.len() == decl.len() => elems.iter().map(Some).collect(),
+                    None => continue,
+                }
+            }
+        };
+        let cols: Vec<Vec<Shape>> = pats
+            .iter()
+            .zip(&decl)
+            .map(|(p, (_, ty))| p.map_or(vec![Shape::Any], |p| shapes(p, Some(ty), own)))
+            .collect();
+        match product(&cols) {
+            Some(more) if rows.len() + more.len() <= COVERAGE_BUDGET => rows.extend(more),
+            _ => return false,
+        }
+    }
+    exhaustive(&rows, &mut COVERAGE_BUDGET.clone())
+}
+
+/// What a fn body shows without the railway: state left behind by an early
+/// exit, an error discarded by `map_err(|_| ..)`, and catch-all `match` arms.
+struct BodyCheck<'a> {
+    file: &'a str,
+    /// The module the fn is in, and its crates' roots, to find the enum a `match` names.
+    module: String,
+    /// The module the impl's type lives in, which keys helpers; see `type_module`.
+    owner_module: String,
+    roots: &'a [String],
+    crates: &'a [String],
+    allows: &'a [Allow],
+    owner: Option<&'a str>,
+    helpers: &'a Helpers,
+    declared: &'a HashSet<String>,
+    variants: &'a [&'a HashMap<String, Variants>],
+    /// Module-level `use` items of those crates, for imported `Option`s.
+    uses: &'a [&'a [UseEntry]],
+    /// To find what a call's result holds; see `Index::holds`.
+    index: &'a Index<'a>,
+    /// `let` bindings of the blocks being walked, outermost first.
+    scopes: Vec<LetScope>,
+    findings: Vec<Finding>,
+    catch_alls: Vec<CatchAll>,
+}
+
+impl<'a> BodyCheck<'a> {
+    fn new(
+        file: &'a str,
+        module: String,
+        index: &'a Index,
+        allows: &'a [Allow],
+        owner: Option<&'a str>,
+        helpers: &'a Helpers,
+    ) -> Self {
+        BodyCheck {
+            file,
+            owner_module: module.clone(),
+            module,
+            roots: &index.roots,
+            crates: &index.krate_files,
+            variants: &index.variants,
+            uses: &index.uses,
+            index,
+            allows,
+            owner,
+            helpers,
+            // Outermost: the crates' consts. A copy of one that owns its value
+            // is fresh; of one whose type is unknown, may or may not be.
+            scopes: vec![const_scope(index)],
+            declared: &index.declared,
+            findings: vec![],
+            catch_alls: vec![],
+        }
+    }
+
+    fn block(mut self, b: &Block) -> Self {
+        self.visit_block(b);
+        self
+    }
+
+    /// The fn's parameters: one that owns its value dies with the fn, as
+    /// a local does; a reference or handle reaches the caller's state.
+    fn params(mut self, sig: &syn::Signature) -> Self {
+        let mut scope = LetScope::default();
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(t) = input {
+                let names = pat_names(&t.pat);
+                match ownership(&t.ty, self.declared) {
+                    Ownership::Owned => scope.owned.extend(names),
+                    Ownership::Shared => scope.params.extend(names),
+                    Ownership::Unknown => {
+                        scope.unsure.extend(names.iter().cloned());
+                        scope.params.extend(names);
+                    }
+                }
+            }
+        }
+        self.scopes.push(scope);
+        self
+    }
+
+    fn closure(mut self, c: &syn::ExprClosure) -> Self {
+        self.visit_expr(&c.body);
+        self
+    }
+
+    /// Flags each exit between statement `i` of `b`, when it does something
+    /// that outlives the fn, and the statement that undoes it.
+    fn check_undo(&mut self, b: &Block, i: usize, owner: Option<&str>, helpers: &Helpers) {
+        let Some(set) = stmt_write(&b.stmts[i], owner, helpers).filter(|w| w.on) else {
+            return;
+        };
+        // `n += 1` or `flag = true` on a `let` binding itself changes only
+        // that binding, whatever it was copied from.
+        let bare = match &b.stmts[i] {
+            Stmt::Expr(Expr::Assign(a), _) => assigned_name(&a.left).is_some(),
+            Stmt::Expr(Expr::Binary(x), _) => assigned_name(&x.left).is_some(),
+            _ => false,
+        };
+        let bound_here = self
+            .scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.kind(&set.root))
+            .is_some_and(|b| !matches!(b, Bound::Param));
+        if bare && bound_here {
+            return;
+        }
+        // A name reassigned on some paths may or may not reach shared state.
+        let confidence = match place(&self.scopes, &set.root, set.shared) {
+            Place::Local => return,
+            Place::Outer => Confidence::Certain,
+            Place::Unsure => Confidence::Possible,
+        };
+        let (key, root) = (set.key.as_str(), set.root.as_str());
+        let later = &b.stmts[i + 1..];
+        // Up to a `let` that shadows the root: past it, the name is another binding.
+        let reach = later
+            .iter()
+            .position(|s| binds(s, root))
+            .map_or(later.len(), |j| j + 1);
+        let sure = later[..reach]
+            .iter()
+            .position(|s| undoes(s, key, root, owner, helpers));
+        // Only a helper that may skip it: every exit to the end of the block
+        // can leave the state behind.
+        // Only something that may skip it: a helper, or a closure called on the
+        // spot that undoes it on some paths. Every exit to the end of the block
+        // can leave the state behind.
+        let maybe = || {
+            later[..reach].iter().any(|s| {
+                stmt_write(s, owner, helpers).is_some_and(|w| w.key == key && !w.on && !w.sure)
+                    || may_undo(s, key, root, owner, helpers)
+            })
+        };
+        let mut exits = Exits {
+            key,
+            root,
+            owner,
+            helpers,
+            shadow: 0,
+            out: vec![],
+        };
+        match sure {
+            Some(j) => {
+                later[..j].iter().for_each(|s| exits.visit_stmt(s));
+                exits.undo_at(&later[j]);
+            }
+            None if maybe() => later.iter().for_each(|s| exits.visit_stmt(s)),
+            None => return, // never undone here: a guard or another fn owns it
+        }
+        for (what, first, last) in exits.out {
+            let message = format!("{what} leaves with {}, skipping {}", set.left, set.undo);
+            self.finding(NO_STUCK_FLAG, first, last, message, confidence);
+        }
+    }
+
+    /// The scope `name` is bound in; a fn parameter, which no scope holds,
+    /// goes in the outermost.
+    fn scope_of(&mut self, name: &str) -> Option<&mut LetScope> {
+        let at = self
+            .scopes
+            .iter()
+            .rposition(|s| s.kind(name).is_some())
+            .unwrap_or(0);
+        self.scopes.get_mut(at)
+    }
+
+    /// `name = value;` on every path from here.
+    fn reassign(&mut self, name: &str, value: &Expr) {
+        let at = self
+            .scopes
+            .iter()
+            .rposition(|s| s.kind(name).is_some())
+            .unwrap_or(0);
+        // A value from a scope inside the one `name` lives in can't be named
+        // from there: settle where it points now.
+        let from = root_name(value);
+        let inner = self
+            .scopes
+            .iter()
+            .rposition(|s| s.kind(&from).is_some())
+            .is_some_and(|k| k > at);
+        let fixed = inner.then(|| place(&self.scopes, &from, false));
+        let Some(scope) = self.scopes.get_mut(at) else {
+            return;
+        };
+        match fixed {
+            None => scope.assign(name, value, &|c, q| {
+                self.index.holds(c, q, &self.module, self.owner)
+            }),
+            Some(Place::Local) => scope.set(name.to_string(), &Bound::Owned),
+            Some(_) => {
+                scope.set(name.to_string(), &Bound::Param);
+                scope.unsure.insert(name.to_string());
+            }
+        }
+    }
+
+    /// A closure called on the spot: its top-level reassignments hold
+    /// afterwards, unless a `return` or `?` may skip them; any others
+    /// happen on some paths only.
+    fn ran(&mut self, cl: &syn::ExprClosure) {
+        let stmts: Vec<Stmt> = match &*cl.body {
+            Expr::Block(b) => b.block.stmts.clone(),
+            e => vec![Stmt::Expr(e.clone(), None)],
+        };
+        let sure = !stmts.iter().any(leaves_early);
+        // The closure's own bindings: assigning one changes nothing outside.
+        let mut own: HashSet<String> = cl.inputs.iter().flat_map(pat_names).collect();
+        for s in &stmts {
+            match s {
+                // Its initialiser runs first, and may reassign a captured name.
+                Stmt::Local(l) => {
+                    for (n, _) in assignments(s) {
+                        if !own.contains(&n) {
+                            self.unsure(&n);
+                        }
+                    }
+                    own.extend(pat_names(&l.pat));
+                }
+                Stmt::Expr(Expr::Assign(a), _)
+                    if let Some(n) = assigned_name(&a.left)
+                        && own.contains(&n) => {}
+                Stmt::Expr(Expr::Assign(a), _) if sure && let Some(n) = assigned_name(&a.left) => {
+                    self.reassign(&n, &a.right)
+                }
+                _ => {
+                    for (n, _) in assignments(s) {
+                        if !own.contains(&n) {
+                            self.unsure(&n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `name` was reassigned on some paths only.
+    fn unsure(&mut self, name: &str) {
+        if let Some(s) = self.scope_of(name) {
+            if s.kind(name).is_none() {
+                s.params.insert(name.to_string());
+            }
+            s.unsure.insert(name.to_string());
+        }
+    }
+
+    fn finding(
+        &mut self,
+        rule: &str,
+        first: usize,
+        last: usize,
+        message: String,
+        confidence: Confidence,
+    ) {
+        let allowed = allowed_at(self.allows, rule, first, last);
+        self.findings.push(Finding {
+            rule: rule.into(),
+            function: None, // filled in once ids are final
+            file: self.file.into(),
+            line: first,
+            message,
+            confidence,
+            allowed,
+        });
+    }
+}
+
+impl<'ast> Visit<'ast> for BodyCheck<'_> {
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_block(&mut self, b: &'ast Block) {
+        // Helpers are looked up by module and type; `self.owner` is the bare type.
+        let owner = self.owner.map(|o| owner_key(&self.owner_module, o));
+        let (owner, helpers) = (owner.as_deref(), self.helpers);
+        self.scopes.push(LetScope::default());
+        for (i, s) in b.stmts.iter().enumerate() {
+            let assigned = assignments(s);
+            // A loop's assignment reaches its statements before it, next time round.
+            for (n, _) in assigned.iter().filter(|(_, looped)| *looped) {
+                self.unsure(n);
+            }
+            self.check_undo(b, i, owner, helpers);
+            self.visit_stmt(s);
+            match s {
+                Stmt::Expr(Expr::Assign(a), _) if let Some(n) = assigned_name(&a.left) => {
+                    self.reassign(&n, &a.right)
+                }
+                // `(|| { busy = shared; })()`: its body runs here, once.
+                Stmt::Expr(Expr::Call(c), _) if let Some(cl) = called_closure(c) => self.ran(cl),
+                // Inside a branch, a loop, a closure or a `let` initialiser:
+                // only on some paths, as far as this tracks.
+                _ => assigned.iter().for_each(|(n, _)| self.unsure(n)),
+            }
+            // Bound after its initialiser, whose effects reach the outer names.
+            if let (Stmt::Local(l), Some(scope)) = (s, self.scopes.last_mut()) {
+                scope.bind(l, &|c, q| self.index.holds(c, q, &self.module, self.owner));
+            }
+        }
+        self.scopes.pop();
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        let mut scope = LetScope::default();
+        c.inputs
+            .iter()
+            .for_each(|p| scope.params.extend(pat_names(p)));
+        // Its body may never run: what it reassigns stays inside it.
+        let outside = self.scopes.clone();
+        self.scopes.push(scope);
+        visit::visit_expr_closure(self, c);
+        self.scopes = outside;
+    }
+
+    fn visit_expr_async(&mut self, a: &'ast syn::ExprAsync) {
+        // Runs only if polled: as for a closure.
+        let outside = self.scopes.clone();
+        visit::visit_expr_async(self, a);
+        self.scopes = outside;
+    }
+
+    fn visit_expr_for_loop(&mut self, f: &'ast syn::ExprForLoop) {
+        self.visit_expr(&f.expr);
+        self.scopes.push(LetScope::params(&f.pat));
+        self.visit_block(&f.body);
+        self.scopes.pop();
+    }
+
+    fn visit_arm(&mut self, a: &'ast syn::Arm) {
+        self.scopes.push(LetScope::params(&a.pat));
+        visit::visit_arm(self, a);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+        self.scopes.push(let_bindings(&i.cond));
+        self.visit_expr(&i.cond);
+        self.visit_block(&i.then_branch);
+        self.scopes.pop();
+        if let Some((_, e)) = &i.else_branch {
+            self.visit_expr(e);
+        }
+    }
+
+    fn visit_expr_while(&mut self, w: &'ast syn::ExprWhile) {
+        self.scopes.push(let_bindings(&w.cond));
+        self.visit_expr(&w.cond);
+        self.visit_block(&w.body);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+        // `|_|`, or `|_e|` that the body never uses.
+        let discards = |c: &syn::ExprClosure| {
+            let mut p = c.inputs.first();
+            if let Some(syn::Pat::Type(t)) = p {
+                p = Some(&*t.pat);
+            }
+            c.inputs.len() == 1
+                && match p {
+                    Some(syn::Pat::Wild(_)) => true,
+                    Some(syn::Pat::Ident(i)) => {
+                        let name = i.ident.to_string();
+                        name.starts_with('_') && !mentions(c.body.to_token_stream(), &name)
+                    }
+                    _ => false,
+                }
+        };
+        if m.method == "map_err"
+            && let Some(Expr::Closure(c)) = m.args.first().filter(|_| m.args.len() == 1)
+            && discards(c)
+        {
+            let name = step_label(&m.receiver).1;
+            let message = format!(
+                "`map_err(|_| ..)` discards the error from `{name}`, so its cause never reaches the caller"
+            );
+            let (first, last) = (line(&m.method), m.span().end().line);
+            self.finding(NO_DISCARD, first, last, message, Confidence::Possible);
+        }
+        visit::visit_expr_method_call(self, m);
+    }
+
+    fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
+        // A guarded arm names its enum, but the catch-all still takes the
+        // variant whenever the guard is false.
+        let (mut named, mut guarded, mut catch) = (vec![], vec![], None);
+        for a in &m.arms {
+            if always_matches(&a.pat) {
+                catch = Some(line(&a.pat));
+            } else if matches!(a.pat, syn::Pat::Guard(_)) {
+                named_variants(&a.pat, self.owner, &mut guarded);
+            } else {
+                named_variants(&a.pat, self.owner, &mut named);
+            }
+        }
+        let mut all = named.iter().chain(&guarded);
+        if let (Some(at), Some((e, ..))) = (catch, all.next())
+            && all.all(|(n, ..)| n == e)
+        {
+            // A variant is covered when its unguarded arms, together, take every
+            // value of it: `C(_)`, or `C(true)` and `C(false)`.
+            let found = self.variants.iter().find_map(|vs| {
+                let key = resolve_enum(vs, e, &self.module, self.roots)?;
+                Some((key, vs.get(key)?))
+            });
+            let decl = found.map(|(_, d)| d);
+            // An `Option` or `Result` declared in, or imported into, the enum's
+            // module shadows the standard one in its fields.
+            let module = found.map_or("", |(k, _)| k.rsplit_once("::").map_or("", |(m, _)| m));
+            let declared = |key: &str| self.variants.iter().any(|vs| vs.contains_key(key));
+            let own: Vec<&str> = ["Option", "Result"]
+                .into_iter()
+                .filter(|n| {
+                    declared(&path_id(module, &[], n))
+                        || self.uses.iter().flat_map(|u| u.iter()).any(|u| {
+                            u.module == module
+                                && match u.name.as_str() {
+                                    // `crate::`, `self::` and `super::` resolved from the
+                                    // importing module, as enum paths are.
+                                    "*" => {
+                                        let path: Vec<String> =
+                                            u.path.iter().cloned().chain([n.to_string()]).collect();
+                                        self.variants.iter().any(|vs| {
+                                            resolve_enum(vs, &path, module, self.roots).is_some()
+                                        })
+                                    }
+                                    name => {
+                                        name == *n
+                                            && !matches!(
+                                                u.path.first().map(String::as_str),
+                                                Some("std" | "core")
+                                            )
+                                    }
+                                }
+                        })
+                })
+                .collect();
+            let mut variants: Vec<&String> = named.iter().map(|(_, v, _)| v).collect();
+            variants.sort();
+            variants.dedup();
+            let covered = variants
+                .into_iter()
+                .filter(|v| {
+                    let payloads: Vec<&Payload> = named
+                        .iter()
+                        .filter(|(_, n, _)| n == *v)
+                        .map(|(.., p)| p)
+                        .collect();
+                    covers(&payloads, decl.and_then(|d| d.get(*v)), &own)
+                })
+                .cloned()
+                .collect();
+            self.catch_alls.push(CatchAll {
+                enum_path: e.clone(),
+                module: self.module.clone(),
+                roots: self.roots.to_vec(),
+                crates: self.crates.to_vec(),
+                named: covered,
+                line: at,
+                allowed: allowed_at(self.allows, NO_CATCH_ALL, at, at),
+            });
+        }
+        visit::visit_expr_match(self, m);
+    }
+}
+
+/// Enum variants by the enum's module path (`billing::ApiError`), outside
+/// `#[cfg(test)]` modules.
+struct Enums {
+    path: Vec<String>,
+    out: HashMap<String, HashSet<String>>,
+    /// Each variant's declared fields, keyed like `out`, for coverage.
+    fields: HashMap<String, Variants>,
+    /// Consts by bare name with their types, `None` for a static, which is
+    /// one place every use reaches. Classified once every type is known.
+    consts: HashMap<String, Vec<Option<syn::Type>>>,
+    /// Names of the types the crate declares, which may shadow standard ones.
+    types: HashSet<String>,
+}
+
+/// Whether a value of some type is its own state, dropped with its binding.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Ownership {
+    Owned,
+    /// A type syntax can't see into: a struct of the crate's, an alias, a
+    /// generic, `impl` or `dyn`. It may or may not hold shared state.
+    Unknown,
+    /// A reference or a shared handle (`Arc`, `Rc`, `Weak`).
+    Shared,
+}
+
+/// How `ty` holds its state. Standard owning types count only when the
+/// crate declares no type of the same name (`declared`):
+/// `type Cell = Arc<AtomicBool>` is not `std::cell::Cell`.
+fn ownership(ty: &syn::Type, declared: &HashSet<String>) -> Ownership {
+    const OWNING: &[&str] = &[
+        "bool",
+        "char",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "u128",
+        "usize",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "i128",
+        "isize",
+        "f32",
+        "f64",
+        "String",
+        "Cell",
+        "RefCell",
+        "OnceCell",
+        "AtomicBool",
+        "AtomicU8",
+        "AtomicU16",
+        "AtomicU32",
+        "AtomicU64",
+        "AtomicUsize",
+        "AtomicI8",
+        "AtomicI16",
+        "AtomicI32",
+        "AtomicI64",
+        "AtomicIsize",
+        "Mutex",
+        "RwLock",
+        "Vec",
+        "VecDeque",
+        "HashMap",
+        "HashSet",
+        "BTreeMap",
+        "BTreeSet",
+        "BinaryHeap",
+        "Box",
+        "Option",
+        "std",
+        "core",
+        "alloc",
+        "cell",
+        "sync",
+        "atomic",
+        "collections",
+        "string",
+        "vec",
+        "boxed",
+        "option",
+    ];
+    let shown = text(ty);
+    let words: Vec<&str> = shown
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()))
+        .collect();
+    let std = |w: &&str| OWNING.contains(w) && !declared.contains(*w);
+    if shown.contains('&')
+        || shown.contains('*')
+        || words
+            .iter()
+            .any(|w| ["Arc", "Rc", "Weak"].contains(w) && !declared.contains(*w))
+    {
+        Ownership::Shared
+    } else if words.iter().all(std) {
+        Ownership::Owned
+    } else {
+        Ownership::Unknown
+    }
+}
+
+/// The outermost scope of a fn: its crates' consts, by how their types
+/// hold state. A static, or a name declared more than once, counts as the
+/// most shared of its declarations.
+fn const_scope(index: &Index) -> LetScope {
+    let mut scope = LetScope::default();
+    let mut each: HashMap<&str, Ownership> = HashMap::new();
+    for (name, tys) in index.consts.iter().flat_map(|c| c.iter()) {
+        for ty in tys {
+            let o = ty
+                .as_ref()
+                .map_or(Ownership::Shared, |t| ownership(t, &index.declared));
+            let at = each.entry(name).or_insert(o);
+            if o > *at {
+                *at = o;
+            }
+        }
+    }
+    for (name, o) in each {
+        match o {
+            Ownership::Owned => {
+                scope.owned.insert(name.to_string());
+            }
+            Ownership::Unknown => {
+                scope.params.insert(name.to_string());
+                scope.unsure.insert(name.to_string());
+            }
+            // Left out: an unbound name already reaches outer state.
+            Ownership::Shared => {}
+        }
+    }
+    scope
+}
+
+/// Variant name to its declared fields.
+type Variants = HashMap<String, syn::Fields>;
+
+impl<'ast> Visit<'ast> for Enums {
+    fn visit_item_enum(&mut self, e: &'ast syn::ItemEnum) {
+        if !is_test(&e.attrs) {
+            self.types.insert(e.ident.to_string());
+            let key = path_id("", &self.path, &e.ident.to_string());
+            let vs = e.variants.iter().map(|v| v.ident.to_string());
+            self.out.entry(key.clone()).or_default().extend(vs);
+            let fs = e
+                .variants
+                .iter()
+                .map(|v| (v.ident.to_string(), v.fields.clone()));
+            self.fields.entry(key).or_default().extend(fs);
+        }
+    }
+
+    fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
+        let ty = Some((*c.ty).clone());
+        self.consts.entry(c.ident.to_string()).or_default().push(ty);
+    }
+
+    fn visit_item_static(&mut self, s: &'ast syn::ItemStatic) {
+        self.consts
+            .entry(s.ident.to_string())
+            .or_default()
+            .push(None);
+    }
+
+    fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+        self.types.insert(s.ident.to_string());
+    }
+
+    fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+        self.types.insert(t.ident.to_string());
+    }
+
+    fn visit_item_union(&mut self, u: &'ast syn::ItemUnion) {
+        self.types.insert(u.ident.to_string());
+    }
+
+    fn visit_item_trait(&mut self, t: &'ast syn::ItemTrait) {
+        self.types.insert(t.ident.to_string());
+    }
+
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if !is_test(&m.attrs) {
+            self.path.push(m.ident.to_string());
+            visit::visit_item_mod(self, m);
+            self.path.pop();
+        }
+    }
+
+    // An enum inside a fn isn't nameable from outside it.
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_impl_item_fn(&mut self, _: &'ast syn::ImplItemFn) {}
+}
+
+/// The enum a `match` in `module` names as `path`, keyed as in `Enums`.
+/// `crate::`, `self::` and `super::` pin where the path starts; otherwise
+/// it's the one enum ending in `path`, or the one in `module` when several
+/// do. `None` when no enum, or more than one, could be meant. `roots` are the
+/// modules of the fn's crate roots.
+pub(crate) fn resolve_enum<'e, V>(
+    enums: &'e HashMap<String, V>,
+    path: &[String],
+    module: &str,
+    roots: &[String],
+) -> Option<&'e str> {
+    let found = |k: &str| enums.get_key_value(k).map(|(k, _)| k.as_str());
+    match path.first().map(String::as_str) {
+        Some("crate") => {
+            let rest = &path[1..];
+            return roots.iter().find_map(|r| found(&path_id(r, rest, "")));
+        }
+        Some("self" | "super") => {
+            let mut at: Vec<&str> = module.split("::").filter(|s| !s.is_empty()).collect();
+            let mut rest = path;
+            while let Some((first, tail)) = rest.split_first() {
+                match first.as_str() {
+                    "self" => {}
+                    "super" => {
+                        at.pop()?;
+                    }
+                    _ => break,
+                }
+                rest = tail;
+            }
+            return found(&path_id(&at.join("::"), rest, ""));
+        }
+        _ => {}
+    }
+    let tail = path.join("::");
+    let suffix = format!("::{tail}");
+    let candidates: Vec<&str> = enums
+        .keys()
+        .map(String::as_str)
+        .filter(|k| *k == tail || k.ends_with(&suffix))
+        .collect();
+    match &candidates[..] {
+        [one] => Some(one),
+        _ => {
+            let here = path_id(module, &[], &tail);
+            candidates.into_iter().find(|k| *k == here)
+        }
+    }
+}
+
 fn tally(nodes: &[Node], c: &mut Coverage) {
     for n in nodes {
         match n {
@@ -3365,6 +6339,7 @@ impl Report {
             unanalysed_try: vec![],
             test_files: HashSet::new(),
             pending: vec![],
+            enums: HashMap::new(),
         }
     }
 
@@ -3381,6 +6356,7 @@ impl Report {
         index: &Index,
     ) {
         let (allows, bad) = parse_allows(src);
+        let helpers = &index.helpers;
         for f in &collector.out {
             let ret = returns(&f.sig.output);
             let default_err = default_err(&ret);
@@ -3406,6 +6382,22 @@ impl Report {
                 locals.visit_block(block);
             }
             let locals = locals.0;
+            let here = module_at(collector, module, &f.path);
+            let mut body = BodyCheck::new(
+                file,
+                here.clone(),
+                index,
+                &allows,
+                f.owner.as_deref(),
+                helpers,
+            );
+            let root = index.roots.first().map_or("", String::as_str);
+            body.owner_module = type_module(collector, module, &f.path, root);
+            body = body.params(f.sig);
+            if let Some(block) = f.block {
+                body = body.block(block);
+            }
+            let error_enum = self.error_enum(&ret, index, &here, f.owner.as_deref());
             self.functions.push(Function {
                 id,
                 name,
@@ -3415,6 +6407,9 @@ impl Report {
                 nodes,
                 macro_try,
                 locals,
+                body_findings: body.findings,
+                catch_alls: body.catch_alls,
+                error_enum,
             });
         }
         for k in &collector.consts {
@@ -3432,6 +6427,31 @@ impl Report {
             }));
     }
 
+    /// The enum a fn's `Result` error type names, resolved in the fn's module
+    /// and crates like a `match` pattern: `ApiError`, `crate::a::Status`, `Self`.
+    fn error_enum(
+        &self,
+        ret: &Returns,
+        index: &Index,
+        module: &str,
+        owner: Option<&str>,
+    ) -> Option<(String, String)> {
+        let Returns::Result { error } = ret else {
+            return None;
+        };
+        let ty = error.split('<').next().unwrap_or(error).trim();
+        let mut path: Vec<String> = ty.split("::").map(|s| s.trim().to_string()).collect();
+        if let (Some(last), Some(o)) = (path.last_mut(), owner)
+            && last == "Self"
+        {
+            *last = o.to_string();
+        }
+        index.krate_files.iter().find_map(|k| {
+            let key = resolve_enum(self.enums.get(k)?, &path, module, &index.roots)?;
+            Some((k.clone(), key.to_string()))
+        })
+    }
+
     /// Each closure in a `const` or `static` as a function of its own, named
     /// by the struct field it fills (`SCENARIOS::build`), else by the item.
     fn walk_const(
@@ -3444,12 +6464,8 @@ impl Report {
         allows: &[Allow],
     ) {
         let item = k.ident.to_string();
-        // The module the item is in: its path less any impl or fn around it.
-        let mut within = k.path.clone();
-        while !within.is_empty() && !collector.imports.modules.contains(&within) {
-            within.pop();
-        }
-        let here = path_id(module, &within, "");
+        let helpers = &index.helpers;
+        let here = module_at(collector, module, &k.path);
         let chain = collector.imports.chain(&k.path, &item);
         let site = Site {
             here: &here,
@@ -3477,8 +6493,18 @@ impl Report {
                 handed_on,
             );
             w.closure_body(c.closure);
+            let body = BodyCheck::new(
+                file,
+                here.clone(),
+                index,
+                allows,
+                k.owner.as_deref(),
+                helpers,
+            )
+            .closure(c.closure);
             let mut locals = Locals::default();
             locals.visit_expr_closure(c.closure);
+            let error_enum = self.error_enum(&ret, index, &here, k.owner.as_deref());
             self.functions.push(Function {
                 id,
                 name: c.label.unwrap_or_else(|| item.clone()),
@@ -3488,6 +6514,9 @@ impl Report {
                 nodes: w.nodes,
                 macro_try: w.macro_try,
                 locals: locals.0,
+                body_findings: body.findings,
+                catch_alls: body.catch_alls,
+                error_enum,
             });
         }
     }
@@ -3548,10 +6577,91 @@ impl Report {
             .iter()
             .map(|(file, module, ..)| (file.as_str(), module.as_str()))
             .collect();
+        // Before walking, so each fn can resolve the enum it returns as an error.
+        let mut variants: HashMap<String, HashMap<String, Variants>> = HashMap::new();
+        let mut consts: HashMap<String, HashMap<String, Vec<Option<syn::Type>>>> = HashMap::new();
+        let mut types: HashMap<String, HashSet<String>> = HashMap::new();
+        for (file, module, _, p) in &parsed {
+            if self.test_files.contains(*file) {
+                continue;
+            }
+            let mut enums = Enums {
+                path: module
+                    .split("::")
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+                out: HashMap::new(),
+                fields: HashMap::new(),
+                consts: HashMap::new(),
+                types: HashSet::new(),
+            };
+            enums.visit_file(p);
+            for krate in &krate_of[file.as_str()] {
+                let into = self.enums.entry(krate.clone()).or_default();
+                for (k, vs) in &enums.out {
+                    into.entry(k.clone())
+                        .or_default()
+                        .extend(vs.iter().cloned());
+                }
+                let into = consts.entry(krate.clone()).or_default();
+                for (k, tys) in &enums.consts {
+                    into.entry(k.clone())
+                        .or_default()
+                        .extend(tys.iter().cloned());
+                }
+                types
+                    .entry(krate.clone())
+                    .or_default()
+                    .extend(enums.types.iter().cloned());
+                let into = variants.entry(krate.clone()).or_default();
+                for (k, vs) in &enums.fields {
+                    into.entry(k.clone())
+                        .or_default()
+                        .extend(vs.iter().map(|(v, f)| (v.clone(), f.clone())));
+                }
+            }
+        }
+        let mut by_crate: HashMap<&str, Vec<(&str, &Collector)>> = HashMap::new();
+        for ((file, module, ..), c) in parsed.iter().zip(&collectors) {
+            if !self.test_files.contains(*file) {
+                for krate in &krate_of[file.as_str()] {
+                    by_crate
+                        .entry(krate)
+                        .or_default()
+                        .push((module.as_str(), c));
+                }
+            }
+        }
+        let helpers_of: HashMap<&str, Helpers> = by_crate
+            .iter()
+            .map(|(k, cs)| {
+                let root = module_by_file
+                    .get(k)
+                    .map_or_else(|| module_of(Path::new(k)), |m| m.to_string());
+                (*k, crate_helpers(cs, &root))
+            })
+            .collect();
         for ((file, module, src, _), c) in parsed.iter().zip(&collectors) {
             let mine = &krate_of[file.as_str()];
             let index = Index {
+                krate_files: mine.clone(),
+                helpers: mine.iter().filter_map(|k| helpers_of.get(k.as_str())).fold(
+                    Helpers::default(),
+                    |mut all, h| {
+                        all.extend(h);
+                        all
+                    },
+                ),
                 file: index_entries(module, c),
+                variants: mine.iter().filter_map(|k| variants.get(k)).collect(),
+                declared: mine
+                    .iter()
+                    .filter_map(|k| types.get(k))
+                    .flatten()
+                    .cloned()
+                    .collect(),
+                consts: mine.iter().filter_map(|k| consts.get(k)).collect(),
                 krates: mine
                     .iter()
                     .filter_map(|k| crates.get(k.as_str()).map(Vec::as_slice))
@@ -3583,6 +6693,12 @@ impl Report {
             }
         }
         let mut findings = vec![];
+        for f in &mut self.functions {
+            for b in &mut f.body_findings {
+                b.function = Some(f.id.clone());
+            }
+            findings.extend(f.body_findings.iter().cloned());
+        }
         for f in &self.functions {
             add_findings(&f.nodes, f, &mut findings);
             tally(&f.nodes, &mut self.coverage);
@@ -3592,6 +6708,50 @@ impl Report {
         self.findings.append(&mut findings);
         self
     }
+}
+
+/// The module an item at collector `path` is in: the path less any impl or fn around it.
+fn module_at(collector: &Collector, module: &str, path: &[String]) -> String {
+    let mut within = path.to_vec();
+    while !within.is_empty() && !collector.imports.modules.contains(&within) {
+        within.pop();
+    }
+    path_id(module, &within, "")
+}
+
+/// The module where an impl's type lives. `path` is the collector path of a
+/// fn inside the impl; its first segment past the module is the impl's
+/// (`super::a::U`, `<a::U as Trait>`). A path there names another module,
+/// as `crate::`, `self::` or `super::` pin it, or relative to this one.
+fn type_module(collector: &Collector, module: &str, path: &[String], root: &str) -> String {
+    let here = module_at(collector, module, path);
+    let depth = here.split("::").filter(|s| !s.is_empty()).count()
+        - module.split("::").filter(|s| !s.is_empty()).count();
+    let Some(segment) = path.get(depth) else {
+        return here;
+    };
+    let ty = segment.trim_start_matches('<');
+    let ty = ty.split(" as ").next().unwrap_or(ty);
+    let ty = ty.split('<').next().unwrap_or(ty);
+    let mut parts: Vec<&str> = ty.split("::").map(str::trim).collect();
+    parts.pop(); // the type itself
+    let mut at: Vec<&str> = match parts.first() {
+        Some(&"crate") => {
+            parts.remove(0);
+            root.split("::").filter(|s| !s.is_empty()).collect()
+        }
+        _ => here.split("::").filter(|s| !s.is_empty()).collect(),
+    };
+    for p in parts {
+        match p {
+            "self" => {}
+            "super" => {
+                at.pop();
+            }
+            name => at.push(name),
+        }
+    }
+    at.join("::")
 }
 
 /// `module::path::name`, skipping empty parts.
@@ -3612,6 +6772,10 @@ fn index_entry(module: &str, f: &RawFn) -> IndexEntry {
         module: path_id(module, &f.path, ""),
         field: false,
         params: vec![],
+        ret: match &f.sig.output {
+            ReturnType::Type(_, t) => Some((**t).clone()),
+            ReturnType::Default => None,
+        },
     }
 }
 
@@ -3624,6 +6788,7 @@ fn index_entries(module: &str, c: &Collector) -> Vec<IndexEntry> {
         module: path_id(module, &f.path, ""),
         field: true,
         params: f.params.clone(),
+        ret: None,
     });
     c.out
         .iter()

@@ -179,6 +179,15 @@ fn fixes(findings: &[&NewFinding]) -> String {
             "no-swallow" => {
                 "propagate the error with `?`, or handle it with `if let Err(e) = ..` when the caller shouldn't fail"
             }
+            "no-stuck-flag" => {
+                "reset the flag on every exit: move the check before it is set, or reset it in a guard's `Drop`"
+            }
+            "no-discard" => {
+                "keep the source error: `map_err(|e| MyError::Variant(e))` or `.context(..)`"
+            }
+            "no-catch-all" => {
+                "add an arm for the new variant, or say in an allow why the catch-all fits it"
+            }
             "no-trace" => {
                 "record the error where it's handled, so it reaches your traces: `tracing::warn!(error = %e, \"..\")`, or `ctx.record_error(&e)` with autotel"
             }

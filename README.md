@@ -428,10 +428,48 @@ flowchart LR
 | | Exits reordered, a return type changed, or `break`/`continue` added or retargeted |
 | | An error handled or ignored without recording it, so it never reaches your traces: `if let Err(e) = send() { retry() }` |
 | | An error handled where it happens added, removed, or changed to catch a different error: `if let Err(e) = send() { log(e) }` |
+| | An early exit that skips resetting a flag the function set (`no-stuck-flag`) |
+| | `map_err(\|_\| ..)` throwing away the error it converts (`no-discard`, possible) |
+| | A new variant of an error enum landing in an existing `_ =>` arm (`no-catch-all`, possible) |
+| | A `?` now inside a loop that had none, so a failure part way leaves the earlier work done |
 | **Low** | A step, failure exit or early return added or removed |
 | | `.context("...")` text or `match` arms changed |
 
 Moved and renamed functions are matched up, so moving code doesn't count as new. Risk points you at the change. The code around it decides whether it matters.
+
+## Exits that leave things behind
+
+Three rules look past the exit itself, at what it skips or hides:
+
+```rust
+// no-stuck-flag: a bad name returns with busy still true, so every later upload is refused
+self.busy.store(true, Ordering::SeqCst);
+let name = resolve_name(name)?;
+upload(&name)?;
+self.busy.store(false, Ordering::SeqCst);
+
+// no-discard: a full disk now reads as a bad row, and the cause never reaches logs
+store.insert(row).map_err(|_| ApiError::InvalidInput(format!("row {i}")))?;
+
+// no-catch-all: after adding ApiError::InvalidInput, a bad request becomes a 500
+match e { ApiError::NotFound => 404, _ => 500 }
+```
+
+`no-stuck-flag` pairs something the function does with a later undo in the same block, and flags each `?` or `return` between them:
+
+- a flag: `x.store(true, ..)`, `x.swap(true, ..)`, `x.set(true)` or `x = true`, undone by writing `false`
+- a counter: `x.fetch_add(n, ..)` and `fetch_sub(n, ..)`, or `x += n` and `x -= n`
+- a key: `x.insert(k)` and `x.remove(&k)`
+- a lock or slot: `lock`/`unlock`, `acquire`/`release`, `push`/`pop`, `inc`/`dec`
+- a call to a method of the same type anywhere in the crate that does one of these to `self`, like `self.start()` and `self.finish()`, followed through helpers that call helpers. A method in the caller's own module wins; one defined by same-named types in several other modules is ambiguous and isn't followed
+
+The undo can also sit in every branch of a later `if`/`else` or `match`, and an exit inside a branch before its undo counts too, as does one in the undo's own arguments (`store(false, ordering()?)`). Writes in a closure called on the spot (`(|| self.busy.set(false))()`) and in macro arguments count, by when they run: always for `format!` or `matches!`'s scrutinee, only on failure for an `assert!` message, never for `debug_assert!`, which release builds skip. `vec![x; n]` and a `matches!` guard (run only when its pattern matches) are read by their own syntax. Other macros' arguments may or may not run, so writes there never count as cleanup and a `?` there isn't counted as an exit. `if busy.swap(false, ..) { .. }` is the reset only when neither branch sets it again; otherwise it's a maybe. A `?` in a standard macro's arguments is an exit. A closure called on the spot is cleanup only if it undoes on every path, its own `return`s included; otherwise it's a maybe, like a helper that can skip. Helpers in an `impl` written against a path (`impl super::a::U`) are filed under the module the path names. A helper counts as cleanup only when nothing in it can return before its undo, and the state is still undone when it ends and at every `return` or `?` on the way, on every path. A later set is fine when a reset reliably follows it. One that can (`if skip() { return; }`) still marks the state as managed, so every exit after the set, to the end of the block, is flagged.
+
+A branch that undoes it before returning passes. So does state held by a guard whose `Drop` undoes it, since there's nothing to pair with, and a `let` binding that owns its value, which goes away with the exit. A `let` reference such as `let busy = &self.busy;`, `let busy: &Cell<bool> = &self.busy;` or `let ref busy = self.busy;` stands for what it points at, and so does `Rc::clone(&self.busy)` or `Arc::clone(..)`. A plain `.clone()` such as `let flag = self.flag.clone();` counts only for atomics, locks and semaphores, which only a shared handle like `Arc` has, since on a `Cell` or a collection it makes a copy. A tuple, array, struct or standard wrapper (`(&self.busy, 0)`, `[shared; 2]`, `Box::new(shared)`) stands for what its parts do, as possibly when they mix local and shared. A call's result stands for what its declared return type holds (`fn flag(&self) -> &AtomicBool` is shared). The callee is found by its path (`a::flag()` in module `a`, `crate::flag()` and `super::flag()` in the modules they name, `Type::new()` on `Type`, a bare `flag()` or `State::new()` in the caller's module or one it glob-imports, each through the caller's `use` items, aliases included) or, for `self.flag()`, on the impl's type. A method on any other receiver, a call errpath can't resolve, or a type it can't see into may point anywhere and is reported as possible. Closure parameters and `for`, `match` and `if let` bindings count as pointing anywhere, and shadow outer names. A reset written after the name is shadowed resets the new binding, so it isn't the undo. errpath is certain of these, so `check` fails on them.
+
+`no-discard` flags `map_err` with a closure that ignores its argument: `|_|`, or `|_e|` when the body never uses `_e`. Sometimes the error carries nothing worth keeping, so it's reported as possible and doesn't fail `check`.
+
+`no-catch-all` compares the error enums on both sides of a review. It flags each `match` with a `_` or binding arm that now catches a new variant, also as possible. An arm for the variant with a guard (`ApiError::C if strict =>`) doesn't count, since the catch-all still takes it when the guard is false. Unguarded arms count together: `C(true)` and `C(false)`, or `C(Some(_))` and `C(None)`, cover `C`, while `C(true)` alone leaves the rest to the catch-all. Each arm is read against the variant's declared fields, so `..` skips the right ones and `Some`/`None` only count when the field is the standard `Option` (`Option` or `std::option::Option`, and not when the enum's module declares or imports another `Option`). Patterns too big to check, past 4096 expanded rows or steps, count as not covering. Payloads syntax can't enumerate, like integers or another enum's variants, only count when an arm takes every value. An enum counts when its name ends in `Error` or some function returns that very enum, resolved by crate and module, as the error of a `Result`. Enums are told apart by module, so `a::ApiError` and `b::ApiError` stay separate. A `match` whose enum name could mean more than one of them is skipped.
 
 ## Errors you can see in your traces
 

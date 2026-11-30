@@ -1141,6 +1141,2080 @@ mod review {
         )
     }
 
+    fn rules(r: &Review) -> Vec<(&str, usize)> {
+        r.new_findings
+            .iter()
+            .map(|f| (f.finding.rule.as_str(), f.finding.line))
+            .collect()
+    }
+
+    const UPLOAD: &str = "fn up(&self) -> Result<(), E> {
+    self.busy.store(true, SeqCst);
+    let r = put();
+    self.busy.store(false, SeqCst);
+    r
+}";
+
+    #[test]
+    fn an_exit_between_setting_and_resetting_a_flag_is_a_finding() {
+        let head = UPLOAD.replace("let r = put();", "check()?;\n    let r = put();");
+        let r = diff(UPLOAD, &head);
+        assert_eq!(rules(&r), [(NO_STUCK_FLAG, 3)]);
+        let f = &r.new_findings[0].finding;
+        assert_eq!(f.confidence, Confidence::Certain);
+        assert!(f.message.contains("`self.busy`"), "{}", f.message);
+        assert_eq!(r.risk, Risk::Moderate);
+        // Already there on both sides: not new.
+        assert!(rules(&diff(&head, &head)).is_empty());
+    }
+
+    #[test]
+    fn exits_that_reset_first_or_leave_a_closure_or_fn_are_fine() {
+        for edit in [
+            "if bad() { self.busy.store(false, SeqCst); return Err(E); }",
+            "let g = || -> Result<(), E> { check()?; Ok(()) };",
+            "fn inner() -> Result<(), E> { check()?; Ok(()) }",
+        ] {
+            let head = UPLOAD.replace("let r = put();", &format!("{edit}\n    let r = put();"));
+            let r = diff(UPLOAD, &head);
+            let found = rules(&r);
+            assert!(!found.contains(&(NO_STUCK_FLAG, 3)), "{edit}: {found:?}");
+        }
+        // Set in an `if` condition, as `swap` usually is, still pairs with the reset.
+        let swap = "fn up(&self) -> Result<(), E> {
+    if self.busy.swap(true, SeqCst) { return Err(E::Busy); }
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        let head = swap.replace("let r = put();", "let n = name()?;\n    let r = put();");
+        assert_eq!(rules(&diff(swap, &head)), [(NO_STUCK_FLAG, 3)]);
+        let allowed = swap.replace(
+            "let r = put();",
+            "// errpath: allow(no-stuck-flag) a bad name poisons the uploader on purpose\n    let n = name()?;\n    let r = put();",
+        );
+        let r = diff(swap, &allowed);
+        assert!(r.new_findings.is_empty());
+        assert_eq!(r.new_allows[0].rule, NO_STUCK_FLAG);
+    }
+
+    /// `UPLOAD` with its set and reset replaced, and an exit added between them.
+    fn stuck(set: &str, reset: &str) -> Vec<(&'static str, usize)> {
+        let base = UPLOAD
+            .replace("self.busy.store(true, SeqCst);", set)
+            .replace("self.busy.store(false, SeqCst);", reset);
+        let head = base.replace("let r = put();", "check()?;\n    let r = put();");
+        let r = diff(&base, &head);
+        r.new_findings
+            .iter()
+            .map(|f| {
+                (
+                    if f.finding.rule == NO_STUCK_FLAG {
+                        NO_STUCK_FLAG
+                    } else {
+                        "other"
+                    },
+                    f.finding.line,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn counters_locks_and_keys_left_behind_are_findings() {
+        for (set, reset) in [
+            (
+                "self.in_flight.fetch_add(1, SeqCst);",
+                "self.in_flight.fetch_sub(1, SeqCst);",
+            ),
+            ("self.pending += 1;", "self.pending -= 1;"),
+            ("self.raw.lock();", "unsafe { self.raw.unlock() };"),
+            ("self.sem.acquire();", "self.sem.release();"),
+            ("self.active.insert(id);", "self.active.remove(&id);"),
+            ("self.busy.set(true);", "self.busy.set(false);"),
+        ] {
+            assert_eq!(stuck(set, reset), [(NO_STUCK_FLAG, 3)], "{set}");
+        }
+        // A different key, or a local that dies with the exit, isn't left behind.
+        assert!(stuck("self.active.insert(a);", "self.active.remove(&b);").is_empty());
+        assert!(stuck("let mut n = 0; n += 1;", "n -= 1;").is_empty());
+        // A local reference stands for the state it points at.
+        assert_eq!(
+            stuck("let busy = &self.busy; busy.set(true);", "busy.set(false);"),
+            [(NO_STUCK_FLAG, 3)]
+        );
+        // A later, unrelated binding of the same name doesn't hide a parameter.
+        let param = "fn up(busy: &Cell<bool>) -> Result<(), E> {
+    { let busy = 0; }
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        let head = param.replace("let r = put();", "check()?;\n    let r = put();");
+        assert_eq!(rules(&diff(param, &head)), [(NO_STUCK_FLAG, 4)]);
+        // Shadowed by an owned local before the set, it is local.
+        let shadow = param.replace("{ let busy = 0; }", "let busy = Cell::new(false);");
+        let head = shadow.replace("let r = put();", "check()?;\n    let r = put();");
+        assert!(rules(&diff(&shadow, &head)).is_empty());
+        // A reference to a local is still local.
+        assert!(stuck("let mut v = vec![]; let r = &mut v; r.push(1);", "r.pop();").is_empty());
+        assert!(
+            stuck(
+                "let mut seen = HashSet::new(); seen.insert(id);",
+                "seen.remove(&id);"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_flag_set_or_reset_by_a_helper_method_counts() {
+        let helpers = "struct U;
+impl U {
+    fn start(&self) { self.busy.store(true, SeqCst); }
+    fn finish(&self) { self.busy.store(false, SeqCst); }
+    fn up(&self) -> Result<(), E> {
+        self.start();
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        let head = helpers.replace("let r = put();", "check()?;\n        let r = put();");
+        let r = diff(helpers, &head);
+        assert_eq!(rules(&r), [(NO_STUCK_FLAG, 7)]);
+        assert!(
+            r.new_findings[0]
+                .finding
+                .message
+                .contains("`self.busy` still true")
+        );
+        // A helper that sets and then clears leaves nothing behind.
+        let both = helpers.replace(
+            "fn start(&self) { self.busy.store(true, SeqCst); }",
+            "fn start(&self) { self.busy.store(true, SeqCst); self.busy.store(false, SeqCst); }",
+        );
+        let head = both.replace("let r = put();", "check()?;\n        let r = put();");
+        assert!(rules(&diff(&both, &head)).is_empty());
+    }
+
+    /// Head is `base` with `check()?;` added before `let r = put();`.
+    fn with_exit(base: &str) -> Review {
+        diff(
+            base,
+            &base.replace("let r = put();", "check()?;\n    let r = put();"),
+        )
+    }
+
+    #[test]
+    fn closure_for_match_and_if_let_bindings_shadow_outer_locals() {
+        for (bind, open, close) in [
+            (
+                "let f = |busy: &Cell<bool>| -> Result<(), E> {",
+                "",
+                "Ok(()) };",
+            ),
+            ("for busy in flags {", "", "}"),
+            ("match pick() { Some(busy) => {", "", "} None => {} }"),
+            ("if let Some(busy) = pick() {", "", "}"),
+            ("while let Some(busy) = next() {", "", "}"),
+        ] {
+            let base = format!(
+                "fn up(flags: &[Cell<bool>]) -> Result<(), E> {{
+    let busy = Cell::new(false);
+    {bind}{open}
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    {close}
+    Ok(())
+}}"
+            );
+            let r = with_exit(&base);
+            assert_eq!(rules(&r), [(NO_STUCK_FLAG, 5)], "{bind}");
+        }
+    }
+
+    #[test]
+    fn a_clone_of_a_shared_handle_still_reaches_the_original() {
+        let shared = "fn up(&self) -> Result<(), E> {
+    let flag = self.flag.clone();
+    flag.store(true, SeqCst);
+    let r = put();
+    flag.store(false, SeqCst);
+    r
+}";
+        assert_eq!(rules(&with_exit(shared)), [(NO_STUCK_FLAG, 4)]);
+        let arc = shared.replace("self.flag.clone()", "Arc::clone(&self.flag)");
+        assert_eq!(rules(&with_exit(&arc)), [(NO_STUCK_FLAG, 4)]);
+        // A cloned collection or Cell is a copy of its own.
+        for (set, undo) in [
+            ("v.push(1);", "v.pop();"),
+            ("v.set(true);", "v.set(false);"),
+        ] {
+            let copy = format!(
+                "fn up(&self) -> Result<(), E> {{
+    let v = self.items.clone();
+    {set}
+    let r = put();
+    {undo}
+    r
+}}"
+            );
+            assert!(rules(&with_exit(&copy)).is_empty(), "{set}");
+        }
+    }
+
+    #[test]
+    fn helpers_are_found_across_the_crate_and_through_each_other() {
+        let lib = "mod u;
+struct U;
+impl U {
+    fn mark(&self) { self.busy.store(true, SeqCst); }
+    fn start(&self) { self.mark(); }
+}";
+        let up = "impl U {
+    fn finish(&self) { self.busy.store(false, SeqCst); }
+    fn up(&self) -> Result<(), E> {
+        self.start();
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        let head = up.replace("let r = put();", "check()?;\n        let r = put();");
+        let r = compare(
+            &report(&[("src/lib.rs", lib), ("src/u.rs", up)]),
+            &report(&[("src/lib.rs", lib), ("src/u.rs", &head)]),
+            false,
+        );
+        assert_eq!(rules(&r), [(NO_STUCK_FLAG, 5)]);
+    }
+
+    #[test]
+    fn an_undo_in_every_branch_counts() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.store(true, SeqCst);
+    let r = put();
+    match r { Ok(_) => self.busy.store(false, SeqCst), Err(_) => { self.busy.store(false, SeqCst); } }
+    r
+}";
+        assert_eq!(rules(&with_exit(base)), [(NO_STUCK_FLAG, 3)]);
+        // An exit inside a branch, before that branch's undo, counts too.
+        let inner = "fn up(&self) -> Result<(), E> {
+    self.busy.store(true, SeqCst);
+    let r = put();
+    if ok() { self.busy.store(false, SeqCst); } else { self.busy.store(false, SeqCst); }
+    r
+}";
+        let head = inner.replace("} else {", "} else { a()?;");
+        assert_eq!(rules(&diff(inner, &head)), [(NO_STUCK_FLAG, 4)]);
+        // A branch with no undo leaves nothing to pair with.
+        let partial = inner.replace("} else { self.busy.store(false, SeqCst); }", "}");
+        assert!(rules(&with_exit(&partial)).is_empty());
+    }
+
+    #[test]
+    fn a_binary_and_its_library_keep_their_root_enums_apart() {
+        let lib = |extra: &str| format!("pub enum ApiError {{ X, Y{extra} }}");
+        let main = |extra: &str| {
+            format!(
+                "enum ApiError {{ X, Y{extra} }}
+fn s(e: &ApiError) -> u8 {{ match e {{ ApiError::X => 1, _ => 2 }} }}
+fn main() {{}}"
+            )
+        };
+        let base = report(&[("src/lib.rs", &lib("")), ("src/main.rs", &main(""))]);
+        // The library's grew; the binary's match is on its own enum.
+        let head = report(&[("src/lib.rs", &lib(", Z")), ("src/main.rs", &main(""))]);
+        assert!(rules(&compare(&base, &head, false)).is_empty());
+        let head = report(&[("src/lib.rs", &lib("")), ("src/main.rs", &main(", Z"))]);
+        assert_eq!(rules(&compare(&base, &head, false)), [(NO_CATCH_ALL, 2)]);
+    }
+
+    #[test]
+    fn an_exit_in_the_undo_itself_counts() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.store(true, SeqCst);
+    let r = put();
+    self.busy.store(false, SeqCst);
+    r
+}";
+        let head = base.replace("store(false, SeqCst)", "store(false, ordering()?)");
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 4)]);
+        // An exit in an `if` body runs after the undo in its condition.
+        let after = base.replace(
+            "self.busy.store(false, SeqCst);",
+            "if self.busy.swap(false, SeqCst) { return Err(E); }",
+        );
+        assert!(rules(&with_exit(&after)).iter().all(|(_, l)| *l == 3));
+    }
+
+    #[test]
+    fn a_helper_that_can_return_before_its_write_is_not_cleanup() {
+        let helpers = "struct U;
+impl U {
+    fn finish(&self) { self.busy.set(false); }
+    fn up(&self) -> Result<(), E> {
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        // With `finish` as cleanup, the early return before it is the finding.
+        let head = helpers.replace("let r = put();", "check()?;\n        let r = put();");
+        assert_eq!(rules(&diff(helpers, &head)), [(NO_STUCK_FLAG, 6)]);
+        // `finish` that can skip its reset isn't cleanup, so there's nothing to
+        // pair with and the caller's exits aren't measured against it.
+        let skips = helpers.replace(
+            "fn finish(&self) { self.busy.set(false); }",
+            "fn finish(&self) { if skip() { return; } self.busy.set(false); }",
+        );
+        // `finish` may skip its reset, so a return after it can leave the flag set.
+        let head = skips.replace("self.finish();", "self.finish();\n        return Err(E);");
+        assert_eq!(rules(&diff(&skips, &head)), [(NO_STUCK_FLAG, 8)]);
+        // And a `self.busy.set(false)` after such a `finish` still pairs.
+        let then = skips.replace(
+            "self.finish();",
+            "self.finish();\n        self.busy.set(false);",
+        );
+        let head = then.replace("self.finish();", "self.finish();\n        check()?;");
+        assert_eq!(rules(&diff(&then, &head)), [(NO_STUCK_FLAG, 8)]);
+    }
+
+    #[test]
+    fn borrowing_a_shadowed_local_is_still_local() {
+        let base = "fn up() -> Result<(), E> {
+    let busy = Cell::new(false);
+    let busy = &busy;
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        assert!(rules(&with_exit(base)).is_empty());
+        // Borrowing a shadowed parameter still reaches the caller's state.
+        let param = base
+            .replace("fn up()", "fn up(busy: &Cell<bool>)")
+            .replace("    let busy = Cell::new(false);\n", "");
+        assert_eq!(rules(&with_exit(&param)), [(NO_STUCK_FLAG, 4)]);
+    }
+
+    #[test]
+    fn impl_paths_compare_by_type_name() {
+        for (indexed, bare) in [
+            ("a::State<T>", "a::State"),
+            ("a::State<Vec<T>, U>", "a::State"),
+            ("a::<State<T> as Tr<u8>>", "a::State"),
+            ("<State as std::fmt::Debug>", "State"),
+            ("a::b", "a::b"),
+        ] {
+            assert_eq!(crate::bare_module(indexed), bare, "{indexed}");
+        }
+    }
+
+    #[test]
+    fn a_call_result_holds_what_its_declared_return_type_does() {
+        // Decls ending in `impl S {` put `up` in that impl, for `self.f()`.
+        let code = |decls: &str, init: &str| {
+            let close = if decls.ends_with('{') { "\n}" } else { "" };
+            format!(
+                "{decls}
+fn up(&self) -> Result<(), E> {{
+    let busy = {init};
+    busy.store(true, Ordering::SeqCst);
+    let r = put();
+    busy.store(false, Ordering::SeqCst);
+    r
+}}{close}"
+            )
+        };
+        let found = |base: &str| {
+            with_exit(base)
+                .new_findings
+                .iter()
+                .map(|f| (f.finding.line, f.finding.confidence))
+                .collect::<Vec<_>>()
+        };
+        let line = |decls: &str| 5 + decls.matches('\n').count();
+        // Declared to return a reference or a handle: shared.
+        for (decls, init) in [
+            (
+                "static FLAG: AtomicBool = AtomicBool::new(false);\nfn get_shared() -> &'static AtomicBool { &FLAG }",
+                "get_shared()",
+            ),
+            (
+                "impl S { fn flag(&self) -> &AtomicBool { &self.busy } }\nimpl S {",
+                "self.flag()",
+            ),
+            (
+                "impl S { fn handle(&self) -> Result<Arc<AtomicBool>, E> { todo!() } }\nimpl S {",
+                "self.handle()?",
+            ),
+        ] {
+            assert_eq!(
+                found(&code(decls, init)),
+                [(line(decls), Confidence::Certain)],
+                "{init}"
+            );
+        }
+        // The callee's own module: `a::flag`, not an unrelated `b::flag`.
+        let modules = "static FLAG: AtomicBool = AtomicBool::new(false);
+mod a { pub fn flag() -> &'static AtomicBool { &super::FLAG } }
+mod b { pub fn flag() -> Cell<bool> { Cell::new(false) } }";
+        assert_eq!(
+            found(&code(modules, "a::flag()")),
+            [(line(modules), Confidence::Certain)]
+        );
+        assert!(found(&code(modules, "b::flag()")).is_empty());
+        // `crate::` and `super::` name the root here, not the caller's own module.
+        let nested = |init: &str| {
+            format!(
+                "static FLAG: AtomicBool = AtomicBool::new(false);
+fn flag() -> &'static AtomicBool {{ &FLAG }}
+mod m {{
+fn flag() -> Cell<bool> {{ Cell::new(false) }}
+fn up(&self) -> Result<(), E> {{
+    let busy = {init};
+    busy.store(true, Ordering::SeqCst);
+    let r = put();
+    busy.store(false, Ordering::SeqCst);
+    r
+}}
+}}"
+            )
+        };
+        for init in ["crate::flag()", "super::flag()"] {
+            assert_eq!(found(&nested(init)), [(8, Confidence::Certain)], "{init}");
+        }
+        for init in ["flag()", "self::flag()"] {
+            assert!(found(&nested(init)).is_empty(), "{init}");
+        }
+        // `a::State::flag()` is `State` in `a`, not an unrelated `b::State`.
+        let types = "static FLAG: AtomicBool = AtomicBool::new(false);
+mod a { pub struct State; impl State { pub fn flag() -> &'static AtomicBool { &super::FLAG } } }
+mod b { pub struct State; impl State { pub fn flag() -> Cell<bool> { Cell::new(false) } } }";
+        for init in ["a::State::flag()", "crate::a::State::flag()"] {
+            assert_eq!(
+                found(&code(types, init)),
+                [(line(types), Confidence::Certain)],
+                "{init}"
+            );
+        }
+        assert!(found(&code(types, "b::State::flag()")).is_empty());
+        // A generic impl is matched by its type's name, its parameters aside.
+        let generic = "static FLAG: AtomicBool = AtomicBool::new(false);
+mod a { pub struct State<T>(T); impl<T> State<T> { pub fn flag() -> &'static AtomicBool { &super::FLAG } } }
+mod b { pub struct State<T>(T); impl<T> State<T> { pub fn flag() -> Cell<bool> { Cell::new(false) } } }";
+        for init in ["a::State::<bool>::flag()", "a::State::flag()"] {
+            assert_eq!(
+                found(&code(generic, init)),
+                [(line(generic), Confidence::Certain)],
+                "{init}"
+            );
+        }
+        assert!(found(&code(generic, "b::State::<bool>::flag()")).is_empty());
+        // An import names its target, under whatever name it brings it in as;
+        // an unrelated fn of that name elsewhere says nothing.
+        let mods = "static FLAG: AtomicBool = AtomicBool::new(false);
+mod a { pub struct State; impl State { pub fn flag() -> &'static AtomicBool { &super::FLAG } }
+pub fn flag() -> &'static AtomicBool { &super::FLAG } }
+mod b { pub struct State; impl State { pub fn get_shared() -> Cell<bool> { Cell::new(false) } }
+pub fn get_shared() -> Cell<bool> { Cell::new(false) } }";
+        for (uses, init) in [
+            ("use a::flag as get_shared;", "get_shared()"),
+            ("use a::flag;", "flag()"),
+            ("use a as x;", "x::flag()"),
+            ("use a::State as S;", "S::flag()"),
+            ("use a::*;", "flag()"),
+            ("use a::*;", "State::flag()"),
+        ] {
+            let decls = format!("{mods}\n{uses}");
+            assert_eq!(
+                found(&code(&decls, init)),
+                [(line(&decls), Confidence::Certain)],
+                "{uses} {init}"
+            );
+        }
+        let decls = format!("{mods}\nuse b::get_shared;");
+        assert!(found(&code(&decls, "get_shared()")).is_empty());
+        // Not declared here nor imported: an unrelated `b::get_shared` doesn't count.
+        assert_eq!(
+            found(&code(mods, "get_shared()")),
+            [(line(mods), Confidence::Possible)]
+        );
+        // Inside `m`, its own `State` (and `a`) win over the root's.
+        let shadow = |init: &str| {
+            format!(
+                "static FLAG: AtomicBool = AtomicBool::new(false);
+struct State;
+impl State {{ fn flag() -> Cell<bool> {{ Cell::new(false) }} }}
+mod a {{ pub fn flag() -> Cell<bool> {{ Cell::new(false) }} }}
+mod m {{
+struct State;
+impl State {{ fn flag() -> &'static AtomicBool {{ &crate::FLAG }} }}
+mod a {{ pub fn flag() -> &'static AtomicBool {{ &crate::FLAG }} }}
+fn up(&self) -> Result<(), E> {{
+    let busy = {init};
+    busy.store(true, Ordering::SeqCst);
+    let r = put();
+    busy.store(false, Ordering::SeqCst);
+    r
+}}
+}}"
+            )
+        };
+        for init in ["State::flag()", "a::flag()", "self::State::flag()"] {
+            assert_eq!(found(&shadow(init)), [(12, Confidence::Certain)], "{init}");
+        }
+        for init in ["crate::State::flag()", "crate::a::flag()"] {
+            assert!(found(&shadow(init)).is_empty(), "{init}");
+        }
+        // A bare `State::flag()` is the caller's module's `State` when it has one.
+        let local = "static FLAG: AtomicBool = AtomicBool::new(false);
+struct State;
+impl State { fn flag() -> &'static AtomicBool { &FLAG } }
+mod b { pub struct State; impl State { pub fn flag() -> Cell<bool> { Cell::new(false) } } }";
+        assert_eq!(
+            found(&code(local, "State::flag()")),
+            [(line(local), Confidence::Certain)]
+        );
+        // A method on anything but `self` is some type's, which syntax can't tell:
+        // not an unrelated fn or method of the same name.
+        for decls in [
+            "fn as_ref() -> Cell<bool> { Cell::new(false) }",
+            "impl Other { fn as_ref(&self) -> Cell<bool> { Cell::new(false) } }",
+        ] {
+            assert_eq!(
+                found(&code(decls, "self.shared.as_ref()")),
+                [(line(decls), Confidence::Possible)],
+                "{decls}"
+            );
+        }
+        // Declared to return something syntax can't see into, or not declared here: may be either.
+        for (decls, init) in [
+            (
+                "struct Guard;\nimpl Guard { fn open() -> Guard { Guard } }",
+                "Guard::open()",
+            ),
+            ("", "get_shared()"),
+            ("", "self.flags.first().unwrap()"),
+            ("", "make(3)"),
+        ] {
+            assert_eq!(
+                found(&code(decls, init)),
+                [(line(decls), Confidence::Possible)],
+                "{init}"
+            );
+        }
+        // Declared to return an owned value, or a standard type's own: local.
+        for (decls, init) in [
+            (
+                "fn fresh() -> AtomicBool { AtomicBool::new(false) }",
+                "fresh()",
+            ),
+            ("", "AtomicBool::new(false)"),
+            ("", "Box::new(AtomicBool::new(false))"),
+        ] {
+            assert!(found(&code(decls, init)).is_empty(), "{init}");
+        }
+    }
+
+    #[test]
+    fn a_value_passed_to_a_constructor_keeps_its_home() {
+        let code = |init: &str, deref: &str| {
+            format!(
+                "fn up(&self, shared: Arc<AtomicBool>) -> Result<(), E> {{
+    let busy = {init};
+    busy{deref}.store(true, Ordering::SeqCst);
+    let r = put();
+    busy{deref}.store(false, Ordering::SeqCst);
+    r
+}}"
+            )
+        };
+        let found = |base: &str| {
+            with_exit(base)
+                .new_findings
+                .iter()
+                .map(|f| (f.finding.line, f.finding.confidence))
+                .collect::<Vec<_>>()
+        };
+        // A standard wrapper holds the very handle: other clones still reach it.
+        for (init, deref) in [
+            ("Box::new(shared)", ""),
+            ("RefCell::new(shared)", ".borrow()"),
+            ("std::sync::Mutex::new(shared)", ".lock().unwrap()"),
+            ("Some(shared)", ".unwrap()"),
+        ] {
+            assert_eq!(
+                found(&code(init, deref)),
+                [(4, Confidence::Certain)],
+                "{init}"
+            );
+        }
+        // Any other call may keep what it's given, or not.
+        for init in [
+            "wrap(shared)",
+            "Guard::new(&self.busy)",
+            "make(&self.busy, 3)",
+        ] {
+            assert_eq!(
+                found(&code(init, "")),
+                [(4, Confidence::Possible)],
+                "{init}"
+            );
+        }
+        // A standard wrapper given only owned values builds something of its own.
+        assert!(found(&code("Box::new(AtomicBool::new(false))", "")).is_empty());
+        // Any other call isn't known by its arguments alone; see
+        // `a_call_result_holds_what_its_declared_return_type_does`.
+        for init in ["make(3)", "Guard::new(Cell::new(true))"] {
+            assert_eq!(
+                found(&code(init, "")),
+                [(4, Confidence::Possible)],
+                "{init}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_array_of_a_shared_reference_is_shared() {
+        let src = "fn up(shared: &AtomicBool) -> Result<(), E> {
+    let flags = [shared; 2];
+    flags[0].store(true, Ordering::SeqCst);
+    let r = put();
+    flags[0].store(false, Ordering::SeqCst);
+    r
+}";
+        let found: Vec<_> = with_exit(src)
+            .new_findings
+            .iter()
+            .map(|f| (f.finding.line, f.finding.confidence))
+            .collect();
+        assert_eq!(found, [(4, Confidence::Certain)]);
+    }
+
+    #[test]
+    fn wrapping_shared_state_in_a_local_aggregate_still_reaches_it() {
+        let code = |init: &str, field: &str| {
+            format!(
+                "fn up(&self, flag: &Arc<AtomicBool>) -> Result<(), E> {{
+    let local = Cell::new(false);
+    let pair = {init};
+    pair.{field}.set(true);
+    let r = put();
+    pair.{field}.set(false);
+    r
+}}"
+            )
+        };
+        let found = |base: &str| {
+            with_exit(base)
+                .new_findings
+                .iter()
+                .map(|f| (f.finding.line, f.finding.confidence))
+                .collect::<Vec<_>>()
+        };
+        // Every part reaches shared state: so does the whole.
+        for (init, field) in [
+            ("(&self.busy, 0)", "0"),
+            ("Wrap { busy: &self.busy }", "busy"),
+            ("Wrap(Arc::clone(flag))", "0"),
+            ("[&self.busy, &self.idle]", "0"),
+            ("[&self.busy; 2]", "0"),
+        ] {
+            assert_eq!(
+                found(&code(init, field)),
+                [(5, Confidence::Certain)],
+                "{init}"
+            );
+        }
+        // Some parts local, some shared: which one is touched isn't followed.
+        for (init, field) in [
+            ("(&local, &self.busy)", "0"),
+            ("Wrap { busy: &self.busy, idle: Cell::new(false) }", "idle"),
+        ] {
+            assert_eq!(
+                found(&code(init, field)),
+                [(5, Confidence::Possible)],
+                "{init}"
+            );
+        }
+        // All local: dies with the fn.
+        for init in [
+            "(&local, 0)",
+            "Wrap { busy: Cell::new(false) }",
+            "(Cell::new(false),)",
+        ] {
+            assert!(found(&code(init, "0")).is_empty(), "{init}");
+        }
+    }
+
+    #[test]
+    fn reassigning_a_reference_moves_what_it_stands_for() {
+        let code = |first: &str, then: &str| {
+            format!(
+                "fn up(&self) -> Result<(), E> {{
+    let local = Cell::new(false);
+    let mut busy = {first};
+    {then}
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}}"
+            )
+        };
+        let found = |base: &str| {
+            with_exit(base)
+                .new_findings
+                .iter()
+                .map(|f| (f.finding.line, f.finding.confidence))
+                .collect::<Vec<_>>()
+        };
+        // From a local cell to shared state: left behind.
+        assert_eq!(
+            found(&code("&local", "busy = &self.busy;")),
+            [(6, Confidence::Certain)]
+        );
+        // From shared state to a local cell: dies with the fn.
+        assert!(found(&code("&self.busy", "busy = &local;")).is_empty());
+        // A plain copy of a reference is the same reference.
+        let param = |then: &str| {
+            format!(
+                "fn up(shared: &Cell<bool>) -> Result<(), E> {{
+    let local = Cell::new(false);
+    let mut busy = &local;
+    {then}
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}}"
+            )
+        };
+        for then in ["busy = shared;", "let busy = shared;"] {
+            assert_eq!(found(&param(then)), [(6, Confidence::Certain)], "{then}");
+        }
+        // Copying a value into a binding and changing it there touches nothing else.
+        let count = "fn up(&self) -> Result<(), E> {
+    let mut n = self.count;
+    let mut m = n;
+    m += 1;
+    let r = put();
+    m -= 1;
+    r
+}";
+        assert!(found(count).is_empty());
+        let copy = |from: &str| {
+            format!(
+                "fn up(n: u32) -> Result<(), E> {{
+    let mut m = {from};
+    m += 1;
+    let r = put();
+    m -= 1;
+    r
+}}"
+            )
+        };
+        assert!(found(&copy("n")).is_empty());
+        let limit = format!("const LIMIT: u32 = 3;\n{}", copy("LIMIT"));
+        assert!(found(&limit).is_empty());
+        // An owned parameter, moved into a binding, still dies with the fn.
+        let owned = param("let busy = cell;").replace("shared: &Cell<bool>", "cell: Cell<bool>");
+        assert!(found(&owned).is_empty());
+        let direct = owned.replace("let busy = cell;", "let busy = &cell;");
+        assert!(found(&direct).is_empty());
+        // A handle parameter reaches shared state; one whose type syntax can't see
+        // into may or may not.
+        let with_type = |ty: &str, decls: &str| {
+            format!(
+                "{decls}{}",
+                owned
+                    .replace("cell: Cell<bool>", &format!("cell: {ty}"))
+                    .replace("fn up(", "fn up<T>(")
+            )
+        };
+        let line = |decls: &str| 6 + decls.matches('\n').count();
+        for (ty, decls, sure) in [
+            ("Arc<AtomicBool>", "", Confidence::Certain),
+            ("Vec<Arc<AtomicBool>>", "", Confidence::Certain),
+            ("T", "", Confidence::Possible),
+            ("impl Flag", "", Confidence::Possible),
+            (
+                "Handle",
+                "struct Handle { busy: Arc<AtomicBool> }\n",
+                Confidence::Possible,
+            ),
+            (
+                "Shared",
+                "type Shared = Arc<AtomicBool>;\n",
+                Confidence::Possible,
+            ),
+            // Owned after all, but syntax can't tell: possible, not certain.
+            (
+                "State",
+                "struct State { busy: Cell<bool> }\n",
+                Confidence::Possible,
+            ),
+            // Not the standard `Cell`, whatever its name.
+            (
+                "Cell<bool>",
+                "type Cell<T> = Arc<AtomicBool>;\n",
+                Confidence::Possible,
+            ),
+        ] {
+            assert_eq!(found(&with_type(ty, decls)), [(line(decls), sure)], "{ty}");
+        }
+        // A const holding a reference aliases what it points at; a static is shared.
+        let konst = format!(
+            "static FLAG: AtomicBool = AtomicBool::new(false);\nconst SHARED: &AtomicBool = &FLAG;\n{}",
+            param("let busy = SHARED;")
+        );
+        assert_eq!(found(&konst), [(8, Confidence::Certain)]);
+        let stat = format!(
+            "static FLAG: Cell<bool> = Cell::new(false);\n{}",
+            param("let busy = &FLAG;")
+        );
+        assert_eq!(found(&stat), [(7, Confidence::Certain)]);
+        // On some paths only: it may be either.
+        for (first, then) in [
+            ("&local", "if c() { busy = &self.busy; }"),
+            ("&self.busy", "if c() { busy = &local; }"),
+            ("&self.busy", "match k { A => busy = &local, _ => {} }"),
+            // A closure called on the spot that may return before it.
+            (
+                "&local",
+                "(|| { if c() { return; } busy = &self.busy; })();",
+            ),
+            // A copy, or a reborrow, of a name that may be either may be either.
+            (
+                "&local",
+                "if c() { busy = &self.busy; }\n    let busy = busy;",
+            ),
+            (
+                "&self.busy",
+                "if c() { busy = &local; }\n    let busy = busy;",
+            ),
+            (
+                "&local",
+                "if c() { busy = &self.busy; }\n    let busy = &*busy;",
+            ),
+            (
+                "&self.busy",
+                "if c() { busy = &local; }\n    let mut b = &local;\n    b = busy;\n    let busy = b;",
+            ),
+        ] {
+            assert_eq!(
+                found(&code(first, then)),
+                [(6 + then.matches('\n').count(), Confidence::Possible)],
+                "{then}"
+            );
+        }
+        // A closure or async block that is never called changes nothing.
+        for then in [
+            "drop(|| { busy = &local; });",
+            "let _f = async { busy = &local; };",
+        ] {
+            assert_eq!(
+                found(&code("&self.busy", then)),
+                [(6, Confidence::Certain)],
+                "{then}"
+            );
+        }
+        for then in [
+            "drop(|| { busy = &self.busy; });",
+            "let _f = || busy = &self.busy;",
+        ] {
+            assert!(found(&code("&local", then)).is_empty(), "{then}");
+        }
+        // A closure called on the spot runs its body, reassignments and all.
+        assert_eq!(
+            found(&code("&local", "(|| { busy = &self.busy; })();")),
+            [(6, Confidence::Certain)]
+        );
+        assert!(found(&code("&self.busy", "(|| { busy = &local; })();")).is_empty());
+        assert!(found(&code("&self.busy", "(|| busy = &local)();")).is_empty());
+        // Its own `busy`, or one an inner block or arm binds, is another binding.
+        for then in [
+            "(|| { let mut busy = &self.busy; busy = &local; })();",
+            "(|busy: &Cell<bool>| { busy = &local; })(&local);",
+            "if c() { let mut busy = &self.busy; busy = &local; }",
+            "match k { Some(mut busy) => busy = &local, None => {} }",
+            "(|| { if c() { let mut busy = &self.busy; busy = &local; } })();",
+        ] {
+            assert_eq!(
+                found(&code("&self.busy", then)),
+                [(6, Confidence::Certain)],
+                "{then}"
+            );
+        }
+        assert!(
+            found(&code(
+                "&local",
+                "(|| { let mut busy = &local; busy = &self.busy; })();"
+            ))
+            .is_empty()
+        );
+        // A `let` initialiser runs, and may reassign a captured name.
+        for (first, then) in [
+            ("&local", "(|| { let _p = { busy = &self.busy; 0 }; })();"),
+            ("&self.busy", "(|| { let _p = { busy = &local; 0 }; })();"),
+            ("&local", "let _p = { busy = &self.busy; 0 };"),
+            ("&self.busy", "let busy2 = { busy = &local; 0 };"),
+        ] {
+            assert_eq!(
+                found(&code(first, then)),
+                [(6, Confidence::Possible)],
+                "{then}"
+            );
+        }
+        // A branchy initialiser points wherever its branches do.
+        let pick = |init: &str| {
+            format!(
+                "fn up(a: &Cell<bool>, b: &Cell<bool>, choose: bool) -> Result<(), E> {{
+    let local = Cell::new(false);
+    let busy: &Cell<bool> = {init};
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}}"
+            )
+        };
+        for (init, want) in [
+            ("if choose { a } else { b }", vec![(5, Confidence::Certain)]),
+            (
+                "match choose { true => a, false => b }",
+                vec![(5, Confidence::Certain)],
+            ),
+            (
+                "if choose { a } else { return Err(E) }",
+                vec![(5, Confidence::Certain)],
+            ),
+            (
+                "if choose { a } else { &local }",
+                vec![(5, Confidence::Possible)],
+            ),
+            ("{ let x = a; x }", vec![(5, Confidence::Possible)]),
+            ("pick(a, b)", vec![(5, Confidence::Possible)]),
+            ("if choose { &local } else { &local }", vec![]),
+            // An arm's own `local` shadows the outer one: it could be anything.
+            (
+                "match choose { Some(local) => local, None => &local }",
+                vec![(5, Confidence::Possible)],
+            ),
+            (
+                "if let Some(local) = choose { local } else { &local }",
+                vec![(5, Confidence::Possible)],
+            ),
+            // Names bound in one arm don't reach another.
+            (
+                "match choose { Some(a) => &local, None => a }",
+                vec![(5, Confidence::Possible)],
+            ),
+            (
+                "match choose { Some(x) => a, None => b }",
+                vec![(5, Confidence::Certain)],
+            ),
+        ] {
+            assert_eq!(found(&pick(init)), want, "{init}");
+        }
+        // Inside the branch that reassigns it, it is the local cell for sure.
+        let inner = "if c() { busy = &local; busy.set(true); check()?; busy.set(false); }";
+        assert_eq!(
+            found(&code("&self.busy", inner)),
+            [(6, Confidence::Possible)]
+        );
+    }
+
+    #[test]
+    fn wrapped_and_let_bound_helper_writes_keep_their_uncertainty() {
+        let code = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    fn maybe_finish(&self) {{ if skip() {{ return; }} self.busy.set(false); }}
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        // `finish` only wraps a maybe, so the return after it can leave the flag set.
+        let wrapped = code("fn finish(&self) { self.maybe_finish(); }");
+        let base = wrapped.replace("        return Err(E);\n", "        r\n");
+        assert_eq!(rules(&diff(&base, &wrapped)), [(NO_STUCK_FLAG, 9)]);
+        // `let old = swap(false, ordering()?)` can exit before it resets.
+        let swap = code("fn finish(&self) { let old = self.busy.swap(false, ordering()?); }")
+            .replace("self.busy.set(true)", "self.busy.store(true, SeqCst)");
+        let base = swap.replace("        return Err(E);\n", "        r\n");
+        assert_eq!(rules(&diff(&base, &swap)), [(NO_STUCK_FLAG, 9)]);
+        // A sure `finish` is cleanup, so the return after it is fine.
+        let sure = code("fn finish(&self) { self.busy.set(false); }");
+        let base = sure.replace("        return Err(E);\n", "        r\n");
+        assert!(rules(&diff(&base, &sure)).is_empty());
+    }
+
+    #[test]
+    fn an_rc_clone_shares_its_cell() {
+        let base = "fn up(&self) -> Result<(), E> {
+    let busy = Rc::clone(&self.busy);
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        assert_eq!(rules(&with_exit(base)), [(NO_STUCK_FLAG, 4)]);
+        let std_path = base.replace("Rc::clone", "std::rc::Rc::clone");
+        assert_eq!(rules(&with_exit(&std_path)), [(NO_STUCK_FLAG, 4)]);
+        // `.clone()` on a `Cell` copies it.
+        let copy = base.replace("Rc::clone(&self.busy)", "self.busy.clone()");
+        assert!(rules(&with_exit(&copy)).is_empty());
+    }
+
+    #[test]
+    fn same_named_types_in_two_modules_keep_their_own_helpers() {
+        let base = "mod a {
+    struct U;
+    impl U { fn start(&self) { self.busy.set(true); } fn stop(&self) { self.busy.set(false); } }
+}
+mod b {
+    struct U;
+    impl U {
+        fn start(&self) {}
+        fn stop(&self) {}
+        fn up(&self) -> Result<(), E> {
+            self.start();
+            let r = put();
+            self.stop();
+            r
+        }
+    }
+}";
+        assert!(rules(&with_exit(base)).is_empty());
+        // In a module whose own `U` has those helpers, the same calls pair up.
+        let own = "mod a {
+    struct U;
+    impl U {
+        fn start(&self) { self.busy.set(true); }
+        fn stop(&self) { self.busy.set(false); }
+        fn up(&self) -> Result<(), E> {
+            self.start();
+            let r = put();
+            self.stop();
+            r
+        }
+    }
+}
+mod b {
+    struct U;
+    impl U { fn start(&self) {} fn stop(&self) {} }
+}";
+        assert_eq!(rules(&with_exit(own)), [(NO_STUCK_FLAG, 8)]);
+    }
+
+    #[test]
+    fn a_reset_of_a_shadowing_binding_is_not_the_undo() {
+        let base = "fn up(busy: &Cell<bool>) -> Result<(), E> {
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        for branch in [
+            "if bad() { let busy = Cell::new(true); busy.set(false); return Err(E); }",
+            "match pick() { Some(busy) => { busy.set(false); return Err(E); } None => {} }",
+            "if let Some(busy) = pick() { busy.set(false); return Err(E); }",
+            "for busy in others() { busy.set(false); return Err(E); }",
+        ] {
+            let head = base.replace("let r = put();", &format!("let r = put();\n    {branch}"));
+            assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 4)], "{branch}");
+        }
+        // Resetting the real one first, then shadowing, is fine.
+        let fine = "if bad() { busy.set(false); let busy = 1; return Err(E); }";
+        let head = base.replace("let r = put();", &format!("let r = put();\n    {fine}"));
+        assert!(rules(&diff(base, &head)).is_empty());
+    }
+
+    #[test]
+    fn renaming_a_local_does_not_renew_its_body_finding() {
+        let base = "fn up(busy: &Cell<bool>) -> Result<(), E> {
+    busy.set(true);
+    check()?;
+    busy.set(false);
+    g().map_err(|_| E::H)?;
+    Ok(())
+}";
+        let head = base.replace("busy", "flag");
+        let r = diff(base, &head);
+        assert!(r.new_findings.is_empty(), "{:?}", rules(&r));
+    }
+
+    #[test]
+    fn a_helper_that_may_set_the_flag_again_is_not_cleanup() {
+        let code = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        let again =
+            code("fn finish(&self) { self.busy.set(false); if retry() { self.busy.set(true); } }");
+        let base = again.replace("        return Err(E);\n", "        r\n");
+        assert_eq!(rules(&diff(&base, &again)), [(NO_STUCK_FLAG, 8)]);
+        // Setting something else afterwards doesn't matter.
+        let other =
+            code("fn finish(&self) { self.busy.set(false); if retry() { self.other.set(true); } }");
+        let base = other.replace("        return Err(E);\n", "        r\n");
+        assert!(rules(&diff(&base, &other)).is_empty());
+    }
+
+    #[test]
+    fn a_return_whose_value_resets_first_is_fine() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        let head = base.replace(
+            "let r = put();",
+            "if bad() { return { self.busy.set(false); Err(E) }; }\n    let r = put();",
+        );
+        assert!(rules(&diff(base, &head)).is_empty());
+        // An exit in the value ahead of its reset still counts.
+        let early = base.replace(
+            "let r = put();",
+            "if bad() { return { check()?; self.busy.set(false); Err(E) }; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &early)), [(NO_STUCK_FLAG, 3)]);
+    }
+
+    #[test]
+    fn an_unpolled_async_block_does_not_set_the_flag_again() {
+        let code = "struct U;
+impl U {
+    fn finish(&self) { self.busy.set(false); let _later = async { self.busy.set(true); }; }
+    fn up(&self) -> Result<(), E> {
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        let head = code.replace(
+            "self.finish();\n        r",
+            "self.finish();\n        return Err(E);",
+        );
+        assert!(rules(&diff(code, &head)).is_empty());
+    }
+
+    #[test]
+    fn an_arm_that_matches_part_of_a_variant_does_not_cover_it() {
+        let code = |extra: &str, arm: &str| {
+            format!(
+                "enum ApiError {{ A, B{extra} }}
+fn status(e: &ApiError) -> u16 {{
+    match e {{
+        ApiError::A => 404,{arm}
+        _ => 500,
+    }}
+}}"
+            )
+        };
+        let base = code("", "");
+        for (variant, arm) in [
+            (", C(bool)", " ApiError::C(true) => 400,"),
+            (
+                ", C { strict: bool }",
+                " ApiError::C { strict: true } => 400,",
+            ),
+        ] {
+            assert_eq!(
+                rules(&diff(&base, &code(variant, arm))),
+                [(NO_CATCH_ALL, 5)],
+                "{arm}"
+            );
+        }
+        for (variant, arm) in [
+            (", C(bool)", " ApiError::C(_) => 400,"),
+            (", C(bool, u8)", " ApiError::C(..) => 400,"),
+            (", C { strict: bool }", " ApiError::C { strict } => 400,"),
+            (", C { strict: bool }", " ApiError::C { .. } => 400,"),
+        ] {
+            assert!(rules(&diff(&base, &code(variant, arm))).is_empty(), "{arm}");
+        }
+    }
+
+    #[test]
+    fn a_reset_inside_a_try_operand_is_fine() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        let head = base.replace(
+            "let r = put();",
+            "if bad() { { self.busy.set(false); work() }?; }\n    let r = put();",
+        );
+        assert!(rules(&diff(base, &head)).is_empty());
+        let early = base.replace(
+            "let r = put();",
+            "if bad() { { check()?; self.busy.set(false); work() }?; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &early)), [(NO_STUCK_FLAG, 3)]);
+    }
+
+    #[test]
+    fn setting_the_flag_again_after_its_reset_is_not_cleanup() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        let head = base.replace(
+            "let r = put();",
+            "if bad() { return { self.busy.set(false); self.busy.set(true); Err(E) }; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 3)]);
+        // Same inside a `?` operand.
+        let op = base.replace(
+            "let r = put();",
+            "if bad() { { self.busy.set(false); self.busy.set(true); work() }?; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &op)), [(NO_STUCK_FLAG, 3)]);
+    }
+
+    #[test]
+    fn only_the_returned_enum_counts_as_an_error_type() {
+        let code = |extra: &str| {
+            format!(
+                "mod a {{ pub enum Status {{ X, Y }} fn f() -> Result<(), Status> {{ Ok(()) }} }}
+mod b {{ pub enum Status {{ X, Y{extra} }} fn s(e: &Status) -> u8 {{ match e {{ Status::X => 1, _ => 2 }} }} }}"
+            )
+        };
+        assert!(rules(&diff(&code(""), &code(", Z"))).is_empty());
+        // Returned from `b` itself, it is the error type.
+        let own = |extra: &str| {
+            code(extra).replace(
+                "fn s(e: &Status)",
+                "fn g() -> Result<(), Status> { Ok(()) } fn s(e: &Status)",
+            )
+        };
+        assert_eq!(rules(&diff(&own(""), &own(", Z"))), [(NO_CATCH_ALL, 2)]);
+    }
+
+    #[test]
+    fn setting_the_flag_again_is_fine_when_a_reset_reliably_follows() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        for value in [
+            "{ self.busy.set(false); self.busy.set(true); self.busy.set(false); Err(E) }",
+            "{ self.busy.set(false); if again() { self.busy.set(true); self.busy.set(false); } Err(E) }",
+            "{ self.busy.set(false); match k() { A => { self.busy.set(true); self.busy.set(false); } _ => {} } Err(E) }",
+        ] {
+            let head = base.replace(
+                "let r = put();",
+                &format!("if bad() {{ return {value}; }}\n    let r = put();"),
+            );
+            assert!(rules(&diff(base, &head)).is_empty(), "{value}");
+        }
+        // Left set on one path, or by a loop body, it isn't cleanup.
+        for value in [
+            "{ self.busy.set(false); if again() { self.busy.set(true); } Err(E) }",
+            "{ self.busy.set(false); for _ in 0..n { self.busy.set(true); } Err(E) }",
+        ] {
+            let head = base.replace(
+                "let r = put();",
+                &format!("if bad() {{ return {value}; }}\n    let r = put();"),
+            );
+            assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 3)], "{value}");
+        }
+        // A helper whose branch sets and then resets is still cleanup.
+        let helper = "struct U;
+impl U {
+    fn finish(&self) { self.busy.set(false); if retry() { self.busy.set(true); self.busy.set(false); } }
+    fn up(&self) -> Result<(), E> {
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        let head = helper.replace(
+            "self.finish();\n        r",
+            "self.finish();\n        return Err(E);",
+        );
+        assert!(rules(&diff(helper, &head)).is_empty());
+    }
+
+    #[test]
+    fn a_helper_that_returns_with_the_flag_set_is_not_cleanup() {
+        let code = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        for finish in [
+            "fn finish(&self) { self.busy.set(false); if retry() { self.busy.set(true); if failed() { return; } self.busy.set(false); } }",
+            "fn finish(&self) { self.busy.set(false); self.busy.set(true); let Some(_) = next() else { return; }; self.busy.set(false); }",
+        ] {
+            let after = code(finish);
+            let base = after.replace("        return Err(E);\n", "        r\n");
+            assert_eq!(
+                rules(&diff(&base, &after)),
+                [(NO_STUCK_FLAG, 8)],
+                "{finish}"
+            );
+        }
+        // Returning only once it's reset again is fine.
+        let fine = code(
+            "fn finish(&self) { self.busy.set(false); if retry() { self.busy.set(true); if failed() { self.busy.set(false); return; } self.busy.set(false); } }",
+        );
+        let base = fine.replace("        return Err(E);\n", "        r\n");
+        assert!(rules(&diff(&base, &fine)).is_empty());
+    }
+
+    #[test]
+    fn a_loop_binding_that_shadows_the_flag_is_not_it() {
+        let base = "fn up(busy: &Cell<bool>, locals: &[Cell<bool>]) -> Result<(), E> {
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        for value in [
+            "{ busy.set(false); for busy in locals { busy.set(true); } Err(E) }",
+            "{ busy.set(false); match pick() { Some(busy) => busy.set(true), None => {} } Err(E) }",
+            "{ busy.set(false); if let Some(busy) = pick() { busy.set(true); } Err(E) }",
+            "{ busy.set(false); while let Some(busy) = next() { busy.set(true); } Err(E) }",
+        ] {
+            let head = base.replace(
+                "let r = put();",
+                &format!("if bad() {{ return {value}; }}\n    let r = put();"),
+            );
+            assert!(rules(&diff(base, &head)).is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_break_past_the_reset_and_a_guard_that_sets_are_not_cleanup() {
+        let code = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        for finish in [
+            "fn finish(&self) { self.busy.set(false); for _ in 0..n { self.busy.set(true); if failed() { break; } self.busy.set(false); } }",
+            "fn finish(&self) { self.busy.set(false); 'out: { self.busy.set(true); if failed() { break 'out; } self.busy.set(false); } }",
+            "fn finish(&self) { self.busy.set(false); match k() { _ if { self.busy.set(true); true } => {} _ => {} } }",
+            "fn finish(&self) { self.busy.set(false); match k() { A if { self.busy.set(true); false } => {} _ => {} } }",
+        ] {
+            let after = code(finish);
+            let base = after.replace("        return Err(E);\n", "        r\n");
+            assert_eq!(
+                rules(&diff(&base, &after)),
+                [(NO_STUCK_FLAG, 8)],
+                "{finish}"
+            );
+        }
+        for finish in [
+            // Reset before the break, or a `continue` back to a loop that resets.
+            "fn finish(&self) { self.busy.set(false); for _ in 0..n { self.busy.set(true); if failed() { self.busy.set(false); break; } self.busy.set(false); } }",
+            "fn finish(&self) { self.busy.set(false); loop { self.busy.set(true); self.busy.set(false); if done() { break; } } }",
+            "fn finish(&self) { self.busy.set(false); match k() { _ if { self.busy.set(true); self.busy.set(false); true } => {} _ => {} } }",
+        ] {
+            let after = code(finish);
+            let base = after.replace("        return Err(E);\n", "        r\n");
+            assert!(rules(&diff(&base, &after)).is_empty(), "{finish}");
+        }
+    }
+
+    #[test]
+    fn guard_bindings_and_while_conditions_are_followed() {
+        let code = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        for finish in [
+            // The guard's `busy` is the arm's binding, not the flag.
+            "fn finish(&self) { self.busy.set(false); match &local() { busy if { busy.set(true); ready() } => (), _ => () } }",
+            // The last, failing check of the condition resets it.
+            "fn finish(&self) { self.busy.set(false); while { self.busy.set(false); retry() } { self.busy.set(true); } }",
+        ] {
+            let after = code(finish);
+            let base = after.replace("        return Err(E);\n", "        r\n");
+            assert!(rules(&diff(&base, &after)).is_empty(), "{finish}");
+        }
+        // A condition that sets it again, last check included, isn't cleanup.
+        let sets = code(
+            "fn finish(&self) { self.busy.set(false); while { self.busy.set(true); retry() } { self.busy.set(false); } }",
+        );
+        let base = sets.replace("        return Err(E);\n", "        r\n");
+        assert_eq!(rules(&diff(&base, &sets)), [(NO_STUCK_FLAG, 8)]);
+    }
+
+    #[test]
+    fn typed_and_ref_bindings_of_a_field_are_the_field() {
+        for bind in [
+            "let busy: &Cell<bool> = &self.busy;",
+            "let ref busy = self.busy;",
+        ] {
+            let base = format!(
+                "fn up(&self) -> Result<(), E> {{
+    {bind}
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}}"
+            );
+            assert_eq!(rules(&with_exit(&base)), [(NO_STUCK_FLAG, 4)], "{bind}");
+        }
+        // A typed owned local is still local.
+        let owned = "fn up() -> Result<(), E> {
+    let busy: Cell<bool> = Cell::new(false);
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        assert!(rules(&with_exit(owned)).is_empty());
+    }
+
+    #[test]
+    fn a_closure_called_on_the_spot_runs_its_writes_now() {
+        let base = "fn up(&self) -> Result<(), E> {
+    (|| self.busy.set(true))();
+    let r = put();
+    (|| self.busy.set(false))();
+    r
+}";
+        assert_eq!(rules(&with_exit(base)), [(NO_STUCK_FLAG, 3)]);
+        // As cleanup in a helper: a return after it is fine.
+        let helper = "struct U;
+impl U {
+    fn finish(&self) { (|| { self.busy.set(false); })() }
+    fn up(&self) -> Result<(), E> {
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        r
+    }
+}";
+        let head = helper.replace(
+            "self.finish();\n        r",
+            "self.finish();\n        return Err(E);",
+        );
+        assert!(rules(&diff(helper, &head)).is_empty());
+        // A `return` inside it leaves the closure, not the helper.
+        let inner = helper.replace(
+            "(|| { self.busy.set(false); })()",
+            "(|| { if skip() { return; } })(); self.busy.set(false);",
+        );
+        let head = inner.replace(
+            "self.finish();\n        r",
+            "self.finish();\n        return Err(E);",
+        );
+        assert!(rules(&diff(&inner, &head)).is_empty());
+    }
+
+    #[test]
+    fn macro_arguments_are_followed() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        // A `?` inside `println!` leaves before the reset.
+        let head = base.replace(
+            "let r = put();",
+            "println!(\"{}\", name()?);\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 3)]);
+        // `debug_assert!` may not run, so a reset inside it isn't cleanup.
+        let helper = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        let debug = helper(
+            "fn finish(&self) { self.busy.set(false); debug_assert!({ self.busy.set(true); true }); }",
+        );
+        let base = debug.replace("        return Err(E);\n", "        r\n");
+        assert!(rules(&diff(&base, &debug)).is_empty());
+        // `assert!` always runs, so the set inside it counts.
+        let always = helper(
+            "fn finish(&self) { self.busy.set(false); assert!({ self.busy.set(true); true }); }",
+        );
+        let base = always.replace("        return Err(E);\n", "        r\n");
+        assert_eq!(rules(&diff(&base, &always)), [(NO_STUCK_FLAG, 8)]);
+    }
+
+    #[test]
+    fn an_impl_for_a_path_files_helpers_under_the_type() {
+        let base = "mod a {
+    pub struct U;
+    impl U {
+        fn up(&self) -> Result<(), E> {
+            self.start();
+            let r = put();
+            self.stop();
+            r
+        }
+    }
+}
+mod a2 {
+    impl super::a::U { fn start(&self) { self.busy.set(true); } fn stop(&self) { self.busy.set(false); } }
+}
+mod b {
+    struct U;
+    impl U { fn start(&self) {} fn stop(&self) {} }
+}";
+        assert_eq!(rules(&with_exit(base)), [(NO_STUCK_FLAG, 6)]);
+    }
+
+    #[test]
+    fn macro_arguments_run_when_the_macro_runs_them() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        // `matches!` evaluates its first argument; the pattern after isn't code.
+        let head = base.replace(
+            "let r = put();",
+            "let _ = matches!(check()?, Some(_));\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 3)]);
+        // An `assert!` message runs only on failure, so it isn't cleanup.
+        let msg = base.replace(
+            "self.busy.set(false);\n    r",
+            "assert!(ready(), \"{}\", { self.busy.set(false); 0 });\n    r",
+        );
+        let head = msg.replace("let r = put();", "check()?;\n    let r = put();");
+        assert!(rules(&diff(&msg, &head)).is_empty(), "no undo to pair with");
+        let helper = |finish: &str| {
+            format!(
+                "struct U;
+impl U {{
+    {finish}
+    fn up(&self) -> Result<(), E> {{
+        self.busy.set(true);
+        let r = put();
+        self.finish();
+        return Err(E);
+    }}
+}}"
+            )
+        };
+        let failing = base.replace(
+            "let r = put();",
+            "if bad() { return { self.busy.set(false); self.busy.set(true); assert!(ready(), \"{}\", { self.busy.set(false); 0 }); Err(E) }; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &failing)), [(NO_STUCK_FLAG, 3)]);
+        // `assert_eq!`'s first two arguments always run.
+        let eq = helper("fn finish(&self) { assert_eq!({ self.busy.set(false); 1 }, 1); }");
+        let base3 = eq.replace("        return Err(E);\n", "        r\n");
+        assert!(rules(&diff(&base3, &eq)).is_empty());
+    }
+
+    #[test]
+    fn a_called_closure_that_can_skip_its_reset_is_a_maybe() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    (|| { if skip() { return; } self.busy.set(false); })();
+    r
+}";
+        // Not sure cleanup: a `?` after it can leave the flag set.
+        let head = base.replace("    r\n}", "    check()?;\n    r\n}");
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 5)]);
+        // One that resets on every path, its returns included, is cleanup.
+        let sure = base.replace(
+            "if skip() { return; }",
+            "if skip() { self.busy.set(false); return; }",
+        );
+        let head = sure.replace("    r\n}", "    check()?;\n    r\n}");
+        assert!(rules(&diff(&sure, &head)).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_macro_and_a_reset_condition_that_sets_again_are_not_cleanup() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        // `ignore!` may never evaluate the reset it's given.
+        let unknown = base.replace(
+            "let r = put();",
+            "if bad() { return { self.busy.set(false); self.busy.set(true); ignore!(self.busy.set(false)); Err(E) }; }\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &unknown)), [(NO_STUCK_FLAG, 3)]);
+        // A known one, like `dbg!`, runs it.
+        let known = unknown.replace("ignore!", "dbg!");
+        assert!(rules(&diff(base, &known)).is_empty());
+        // `if busy.swap(false) { busy.store(true) }` resets only sometimes.
+        let atomics = "fn up(busy: &AtomicBool) -> Result<(), E> {
+    busy.store(true, SeqCst);
+    let r = put();
+    if busy.swap(false, SeqCst) { busy.store(true, SeqCst); }
+    r
+}";
+        let head = atomics.replace("    r\n}", "    check()?;\n    r\n}");
+        assert_eq!(rules(&diff(atomics, &head)), [(NO_STUCK_FLAG, 5)]);
+        // With nothing written back, the condition is the reset.
+        let plain = atomics.replace("{ busy.store(true, SeqCst); }", "{ log(); }");
+        let head = plain.replace("    r\n}", "    check()?;\n    r\n}");
+        assert!(rules(&diff(&plain, &head)).is_empty());
+    }
+
+    #[test]
+    fn standard_macro_syntax_and_unknown_macros() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        for exit in [
+            "let _v = vec![value()?; 4];",
+            "let _m = matches!(value(), Some(_) if check()?);",
+            "let _m = matches!(value(), Some(_) | None if check()?);",
+        ] {
+            let head = base.replace("let r = put();", &format!("{exit}\n    let r = put();"));
+            assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 3)], "{exit}");
+        }
+        // A `?` given to a macro that may never evaluate it isn't a certain exit.
+        let head = base.replace("let r = put();", "ignore!(check()?);\n    let r = put();");
+        assert!(rules(&diff(base, &head)).is_empty());
+    }
+
+    #[test]
+    fn matches_guard_bindings_and_assert_failure_order() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        let ret = |value: &str| {
+            base.replace(
+                "let r = put();",
+                &format!("if bad() {{ return {value}; }}\n    let r = put();"),
+            )
+        };
+        // The guard's `busy` is the pattern's binding, not the flag.
+        let local = "fn up(busy: &Cell<bool>) -> Result<(), E> {
+    busy.set(true);
+    let r = put();
+    busy.set(false);
+    r
+}";
+        let head = local.replace(
+            "let r = put();",
+            "if bad() { return { busy.set(false); let _ = matches!(&cell(), busy if { busy.set(true); ready() }); Err(E) }; }\n    let r = put();",
+        );
+        assert!(rules(&diff(local, &head)).is_empty());
+        // On failure the message arguments run in order: `check()?` leaves with it set.
+        let failing = ret(
+            "{ self.busy.set(false); assert!(ready(), \"{} {}\", { self.busy.set(true); 0 }, check()?); Err(E) }",
+        );
+        assert_eq!(rules(&diff(base, &failing)), [(NO_STUCK_FLAG, 3)]);
+    }
+
+    #[test]
+    fn calling_an_async_closure_runs_nothing_yet() {
+        let base = "fn up(&self) -> Result<(), E> {
+    self.busy.set(true);
+    let r = put();
+    self.busy.set(false);
+    r
+}";
+        // Not cleanup: a `?` after it, before the real reset, still leaves it set.
+        let head = base.replace(
+            "let r = put();",
+            "let _f = (async || self.busy.set(false))();\n    check()?;\n    let r = put();",
+        );
+        assert_eq!(rules(&diff(base, &head)), [(NO_STUCK_FLAG, 4)]);
+        // Nor does one that sets it spoil real cleanup in a return value.
+        let head = base.replace(
+            "let r = put();",
+            "if bad() { return { self.busy.set(false); let _f = (async || self.busy.set(true))(); Err(E) }; }\n    let r = put();",
+        );
+        assert!(rules(&diff(base, &head)).is_empty());
+    }
+
+    #[test]
+    fn arms_that_together_cover_a_variant_cover_it() {
+        let code = |extra: &str, arms: &str| {
+            format!(
+                "enum ApiError {{ A, B{extra} }}
+fn status(e: &ApiError) -> u16 {{
+    match e {{
+        ApiError::A => 404,{arms}
+        _ => 500,
+    }}
+}}"
+            )
+        };
+        let base = code("", "");
+        for (variant, arms) in [
+            (
+                ", C(bool)",
+                " ApiError::C(true) => 400, ApiError::C(false) => 401,",
+            ),
+            (", C(bool)", " ApiError::C(true | false) => 400,"),
+            (
+                ", C(bool)",
+                " ApiError::C(true) | ApiError::C(false) => 400,",
+            ),
+            (
+                ", C(Option<u8>)",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(bool, bool)",
+                " ApiError::C(true, _) => 400, ApiError::C(false, _) => 401,",
+            ),
+            (
+                ", C { strict: bool }",
+                " ApiError::C { strict: true } => 400, ApiError::C { strict: false } => 401,",
+            ),
+            (
+                ", C(bool, bool, bool)",
+                " ApiError::C(true, ..) => 400, ApiError::C(false, ..) => 401,",
+            ),
+            (
+                ", C(std::option::Option<u8>)",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            // Another module's `Option`, not imported here, leaves the standard one.
+            (
+                ", C(Option<bool>) } mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) | ApiError::C(None) => 400,",
+            ),
+        ] {
+            assert!(
+                rules(&diff(&base, &code(variant, arms))).is_empty(),
+                "{arms}"
+            );
+        }
+        for (variant, arms) in [
+            (
+                ", C(bool, bool)",
+                " ApiError::C(true, true) => 400, ApiError::C(false, false) => 401,",
+            ),
+            (
+                ", C(Option<bool>)",
+                " ApiError::C(Some(true)) => 400, ApiError::C(None) => 401,",
+            ),
+            (", C(u8)", " ApiError::C(0) => 400, ApiError::C(1) => 401,"),
+            (
+                ", C(bool)",
+                " ApiError::C(true) => 400, ApiError::C(false) if strict() => 401,",
+            ),
+            // The crate's own `Some` and `None`, not Option's: `Other` is left.
+            (
+                ", C(Payload) } enum Payload { Some(bool), None, Other",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            // Someone else's `Option`, by path or declared in the crate: `Extra` is left.
+            (
+                ", C(custom::Option<u8>) } mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(Option<u8>) } enum Option<T> { Some(T), None, Extra ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(Option<u8>) } use custom::Option; mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(Option<u8>) } use custom::*; mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(Option<u8>) } use self::custom::*; mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            (
+                ", C(Option<u8>) } use crate::custom::*; mod custom { pub enum Option<T> { Some(T), None, Extra } ",
+                " ApiError::C(Some(_)) => 400, ApiError::C(None) => 401,",
+            ),
+            // `..` skips different fields: `C(false, _, true)` is left.
+            (
+                ", C(bool, bool, bool)",
+                " ApiError::C(true, ..) => 400, ApiError::C(.., false) => 401,",
+            ),
+        ] {
+            assert_eq!(
+                rules(&diff(&base, &code(variant, arms))),
+                [(NO_CATCH_ALL, 5)],
+                "{arms}"
+            );
+        }
+    }
+
+    #[test]
+    fn coverage_gives_up_on_patterns_too_big_to_check() {
+        let code = |extra: &str, arms: &str| {
+            format!(
+                "enum ApiError {{ A{extra} }}
+fn status(e: &ApiError) -> u16 {{
+    match e {{
+        ApiError::A => 404,{arms}
+        _ => 500,
+    }}
+}}"
+            )
+        };
+        let base = code("", "");
+        let fields = vec!["bool"; 30].join(", ");
+        // 2^30 rows if expanded.
+        let all = vec!["true | false"; 30].join(", ");
+        let head = code(
+            &format!(", C({fields})"),
+            &format!(" ApiError::C({all}) => 400,"),
+        );
+        assert_eq!(rules(&diff(&base, &head)), [(NO_CATCH_ALL, 5)]);
+        // Few rows, but every column splits in two when checked.
+        let arms: String = (0..30)
+            .flat_map(|i| {
+                ["true", "false"].map(|b| {
+                    let mut row = vec!["_"; 30];
+                    row[i] = b;
+                    format!(" ApiError::C({}) => 400,", row.join(", "))
+                })
+            })
+            .collect();
+        let head = code(&format!(", C({fields})"), &arms);
+        assert_eq!(rules(&diff(&base, &head)), [(NO_CATCH_ALL, 5)]);
+    }
+
+    #[test]
+    fn closures_in_consts_get_the_body_rules() {
+        let base = "const RUN: fn() -> Result<(), E> = || { g().map_err(E::G)?; Ok(()) };";
+        let head = base.replace("E::G", "|_| E::H");
+        assert_eq!(rules(&diff(base, &head)), [(NO_DISCARD, 1)]);
+    }
+
+    #[test]
+    fn same_named_error_enums_in_two_modules_stay_apart() {
+        let module = |extra: &str| {
+            format!(
+                "mod a {{ pub enum ApiError {{ X, Y{extra} }} fn s(e: &ApiError) -> u8 {{ match e {{ ApiError::X => 1, _ => 2 }} }} }}
+mod b {{ pub enum ApiError {{ X, Y }} fn s(e: &ApiError) -> u8 {{ match e {{ ApiError::X => 1, _ => 2 }} }} }}"
+            )
+        };
+        let r = diff(&module(""), &module(", Z"));
+        let found: Vec<_> = r
+            .new_findings
+            .iter()
+            .map(|f| f.finding.function.clone())
+            .collect();
+        assert_eq!(found, [Some("a::s".to_string())]);
+        // Named by its full path from elsewhere, it resolves too.
+        let outside = |extra: &str| {
+            format!(
+                "mod a {{ pub enum ApiError {{ X, Y{extra} }} }}
+mod b {{ pub enum ApiError {{ X, Y }} }}
+fn s(e: &a::ApiError) -> u8 {{ match e {{ crate::a::ApiError::X => 1, _ => 2 }} }}"
+            )
+        };
+        assert_eq!(
+            rules(&diff(&outside(""), &outside(", Z"))),
+            [(NO_CATCH_ALL, 3)]
+        );
+    }
+
+    #[test]
+    fn crate_self_and_super_paths_pin_the_enum() {
+        // `crate::ApiError` inside `m` is the root one, not `m::ApiError`.
+        for prefix in ["crate::", "super::"] {
+            let code = |extra: &str| {
+                format!(
+                    "pub enum ApiError {{ X, Y{extra} }}
+mod m {{ pub enum ApiError {{ X, Y }} fn s(e: &{prefix}ApiError) -> u8 {{ match e {{ {prefix}ApiError::X => 1, _ => 2 }} }} }}"
+                )
+            };
+            assert_eq!(
+                rules(&diff(&code(""), &code(", Z"))),
+                [(NO_CATCH_ALL, 2)],
+                "{prefix}"
+            );
+        }
+        // `self::ApiError` inside `m` is `m`'s, so growing the root one isn't news.
+        let own = |extra: &str| {
+            format!(
+                "pub enum ApiError {{ X, Y{extra} }}
+mod m {{ pub enum ApiError {{ X, Y }} fn s(e: &self::ApiError) -> u8 {{ match e {{ self::ApiError::X => 1, _ => 2 }} }} }}"
+            )
+        };
+        assert!(rules(&diff(&own(""), &own(", Z"))).is_empty());
+    }
+
+    #[test]
+    fn relative_glob_imports_of_a_custom_option_shadow_the_standard_one() {
+        let code = |import: &str, extra: &str| {
+            format!(
+                "mod custom {{ pub enum Option<T> {{ Some(T), None, Extra }} }}
+mod api {{ use {import}; mod inner {{ pub enum Option<T> {{ Some(T), None, Extra }} }}
+pub enum ApiError {{ A{extra} }}
+fn s(e: &ApiError) -> u8 {{ match e {{ ApiError::A => 1, ApiError::C(Some(_)) => 2, ApiError::C(None) => 3, _ => 4 }} }} }}"
+            )
+        };
+        for import in ["super::custom::*", "crate::custom::*", "self::inner::*"] {
+            assert_eq!(
+                rules(&diff(&code(import, ""), &code(import, ", C(Option<u8>)"))),
+                [(NO_CATCH_ALL, 4)],
+                "{import}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_err_that_ignores_the_error_is_a_possible_finding() {
+        let base = "fn f() -> Result<(), E> { g().map_err(E::G)?; Ok(()) }";
+        for closure in ["|_| E::H", "|_e| E::H", "|_: GError| E::H"] {
+            let head = base.replace("E::G", closure);
+            let r = diff(base, &head);
+            assert_eq!(rules(&r), [(NO_DISCARD, 1)], "{closure}");
+            assert_eq!(r.new_findings[0].finding.confidence, Confidence::Possible);
+        }
+        // Renaming the fn doesn't make an existing discard new.
+        let old = "fn f() -> Result<(), E> { g().map_err(|_| E::H)?; Ok(()) }";
+        let renamed = old.replace("fn f(", "fn renamed(");
+        assert!(rules(&diff(old, &renamed)).is_empty());
+        for kept in [
+            "|e| E::H(e)",
+            "|_e| E::H(_e)",
+            "|_e| E::H(format!(\"{_e}\"))",
+        ] {
+            let head = base.replace("E::G", kept);
+            assert!(rules(&diff(base, &head)).is_empty(), "{kept}");
+        }
+    }
+
+    const STATUS: &str = "enum ApiError { NotFound, Busy }
+fn status(e: &ApiError) -> u16 {
+    match e {
+        ApiError::NotFound => 404,
+        _ => 500,
+    }
+}";
+
+    #[test]
+    fn a_new_error_variant_caught_by_a_wildcard_is_a_possible_finding() {
+        let head = STATUS.replace("Busy }", "Busy, Invalid }");
+        let r = diff(STATUS, &head);
+        assert_eq!(rules(&r), [(NO_CATCH_ALL, 5)]);
+        assert!(r.new_findings[0].finding.message.contains("`Invalid`"));
+        // Given its own arm, the wildcard no longer takes it.
+        let handled = head.replace("_ => 500", "ApiError::Invalid => 400,\n        _ => 500");
+        assert!(rules(&diff(STATUS, &handled)).is_empty());
+        // A guarded arm handles it only sometimes: the rest still falls to `_`.
+        let guarded = head.replace(
+            "_ => 500",
+            "ApiError::Invalid if strict() => 400,\n        _ => 500",
+        );
+        assert_eq!(rules(&diff(STATUS, &guarded)), [(NO_CATCH_ALL, 6)]);
+        // Not an error type: an enum may grow a variant its catch-all is meant for.
+        let colour = STATUS.replace("ApiError", "Colour");
+        let more = colour.replace("Busy }", "Busy, Invalid }");
+        assert!(rules(&diff(&colour, &more)).is_empty());
+        // `Self::` inside the impl names the same enum.
+        let in_impl = "enum ApiError { A, B }
+impl ApiError { fn code(&self) -> u16 { match self { Self::A => 1, _ => 2 } } }";
+        let grown = in_impl.replace("A, B }", "A, B, C }");
+        assert_eq!(rules(&diff(in_impl, &grown)), [(NO_CATCH_ALL, 2)]);
+    }
+
+    #[test]
+    fn a_new_try_inside_a_loop_raises_the_risk() {
+        let base = "fn f(rows: &[R]) -> Result<(), E> { insert_all(rows)?; Ok(()) }";
+        let head = "fn f(rows: &[R]) -> Result<(), E> { for r in rows { insert(r)?; } Ok(()) }";
+        let r = diff(base, head);
+        assert!(r.functions[0].fails_mid_loop);
+        assert_eq!(r.risk, Risk::Moderate);
+        assert!(r.markdown.contains("inside a loop"));
+        // An existing `?` moved into a loop counts too.
+        let moved =
+            "fn f(rows: &[R]) -> Result<(), E> { for r in rows { insert_all(rows)?; } Ok(()) }";
+        let r = diff(base, moved);
+        assert!(r.functions[0].fails_mid_loop, "{r:?}");
+        // A loop that already had one isn't news.
+        let more = head.replace("insert(r)?;", "insert(r)?; index(r)?;");
+        let r = diff(head, &more);
+        assert!(!r.functions[0].fails_mid_loop);
+        assert_eq!(r.risk, Risk::Low);
+    }
+
     const BASE: &str = "fn a() -> Result<u32, E> { Ok(1) }
         fn b() -> Result<u32, E> { Ok(1) }
         fn f() -> Result<u32, Top> { let x = a()?; Ok(x) }";
