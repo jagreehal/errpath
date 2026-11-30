@@ -1,0 +1,4 @@
+interface:
+  display_name: 'errpath'
+  short_description: 'Review how a Rust change affects panics, dropped errors and error propagation'
+  default_prompt: "Use $errpath to review this branch against main and check each finding in depth."

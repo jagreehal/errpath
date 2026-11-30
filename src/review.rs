@@ -5,8 +5,8 @@
 //! error is converted, whether it's allowed). Comparing them separately keeps
 //! "same call, now inside an `if`" from cancelling out as no change.
 use crate::{
-    Confidence, Coverage, ErrorSource, Finding, Function, Locals, NO_SWALLOW, Node, Report,
-    Returns, add_findings, module_of, render,
+    Confidence, Coverage, ErrorSource, Finding, Function, Locals, NO_CATCH_ALL, NO_SWALLOW, Node,
+    Report, Returns, add_findings, module_of, render, resolve_enum,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -94,6 +94,9 @@ pub struct Item {
     /// What makes two items the same across refs.
     #[serde(skip)]
     key: String,
+    /// Inside a loop, so it can fail after earlier iterations did their work.
+    #[serde(skip)]
+    looped: bool,
     #[serde(skip)]
     finding: Option<Finding>,
 }
@@ -126,6 +129,9 @@ pub struct FnChange {
     pub changed: Vec<ItemChange>,
     /// The exits on both sides run in a different order.
     pub reordered: bool,
+    /// A `?` now runs inside a loop where none did, so a failure can leave a
+    /// batch half done.
+    pub fails_mid_loop: bool,
     #[serde(skip)]
     diagram: Option<String>,
 }
@@ -227,6 +233,7 @@ fn flatten(nodes: &[Node], f: &Function, context: &str, tags: &[Frame], out: &mu
                 target: None,
             },
             key,
+            looped: tags.iter().any(|t| t.is_loop),
             finding: finding.clone(),
         };
         match n {
@@ -442,6 +449,7 @@ fn items(f: &Function) -> Vec<Item> {
         line: f.line,
         state: State::default(),
         key: "macro".into(),
+        looped: false,
         finding: None,
     };
     out.extend((0..f.macro_try).map(macro_try));
@@ -763,9 +771,93 @@ fn new_bad_allows(base: &Report, head: &Report) -> Vec<Finding> {
     out
 }
 
+/// Body findings (`no-stuck-flag`, `no-discard`) that are new: each in an
+/// added fn, and in a paired fn those its base side didn't have, matched by
+/// rule and message so a moved line or a renamed fn doesn't count.
+fn new_body_findings(pairs: &[(&Function, &Function)], added: &[&Function]) -> Vec<Finding> {
+    let key = |f: &Finding| (f.rule.clone(), f.message.clone(), f.allowed.is_some());
+    let mut out: Vec<Finding> = added
+        .iter()
+        .flat_map(|f| f.body_findings.iter().cloned())
+        .collect();
+    for (b, h) in pairs {
+        let mut left: Vec<_> = b.body_findings.iter().map(key).collect();
+        // Messages name locals: compare head's in base's names, so a rename isn't new.
+        let names = renames(&b.locals, &h.locals);
+        for f in &h.body_findings {
+            let mut k = key(f);
+            k.1 = rename(&k.1, &names);
+            match left.iter().position(|old| *old == k) {
+                Some(i) => {
+                    left.swap_remove(i);
+                }
+                None => out.push(f.clone()),
+            }
+        }
+    }
+    out
+}
+
+/// `ApiError` from `crate::ApiError` or `ApiError<T>`.
+fn bare(ty: &str) -> &str {
+    let ty = ty.split('<').next().unwrap_or(ty);
+    ty.rsplit("::").next().unwrap_or(ty).trim()
+}
+
+/// Catch-all arms that take a variant this change added to an error enum: one
+/// named `..Error`, or returned as the error of some fn.
+fn new_catch_alls(base: &Report, head: &Report) -> Vec<Finding> {
+    // The enums some fn returns as its error, by identity: crate and module.
+    let errors: HashSet<(&str, &str)> = head
+        .functions
+        .iter()
+        .filter_map(|f| f.error_enum.as_ref())
+        .map(|(k, e)| (k.as_str(), e.as_str()))
+        .collect();
+    let mut out = vec![];
+    for f in &head.functions {
+        for c in &f.catch_alls {
+            // The first of the fn's crates where the name means one enum.
+            let Some((krate, key)) = c.crates.iter().find_map(|k| {
+                let enums = head.enums.get(k)?;
+                Some((k, resolve_enum(enums, &c.enum_path, &c.module, &c.roots)?))
+            }) else {
+                continue; // no enum, or more than one, by that name
+            };
+            let name = bare(key);
+            if !(name.ends_with("Error") || errors.contains(&(krate.as_str(), key))) {
+                continue;
+            }
+            let now = head.enums.get(krate).and_then(|e| e.get(key));
+            let was = base.enums.get(krate).and_then(|e| e.get(key));
+            let (Some(now), Some(was)) = (now, was) else {
+                continue;
+            };
+            let mut added: Vec<_> = now
+                .difference(was)
+                .filter(|v| !c.named.contains(v))
+                .collect();
+            added.sort();
+            out.extend(added.into_iter().map(|v| Finding {
+                rule: NO_CATCH_ALL.into(),
+                function: Some(f.id.clone()),
+                file: f.file.clone(),
+                line: c.line,
+                message: format!(
+                    "the catch-all arm of this `match` on `{name}` takes the new variant `{v}`"
+                ),
+                confidence: Confidence::Possible,
+                allowed: c.allowed.clone(),
+            }));
+        }
+    }
+    out
+}
+
 /// Compares two analysed refs. Pure, so everything but git is testable here.
 pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review {
     let (pairs, added, removed) = pair(&base.functions, &head.functions);
+    let body_findings = new_body_findings(&pairs, &added);
     let mut functions = vec![];
     let mut moved = 0;
     for (b, h) in pairs {
@@ -783,6 +875,9 @@ pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review 
         let exact_order = |list: &[Item]| list.iter().map(exact).collect::<Vec<_>>();
         let reordered = order(&without(&bi, &minus)) != order(&without(&hi, &plus))
             || (unchanged && exact_order(&bi) != exact_order(&hi));
+        let looped_step = |list: &[Item]| list.iter().any(|i| i.kind == ItemKind::Step && i.looped);
+        // Before, no `?` ran in a loop; now one does, added or moved there.
+        let fails_mid_loop = looped_step(&hi) && !looped_step(&bi);
         let returns = (b.returns != h.returns).then(|| ReturnsChange {
             from: describe(&b.returns),
             to: describe(&h.returns),
@@ -802,6 +897,7 @@ pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review 
             removed: minus,
             changed,
             reordered,
+            fails_mid_loop,
             diagram: Some(render(&h.name, &h.nodes)),
         });
     }
@@ -821,6 +917,7 @@ pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review 
                 removed: vec![],
                 changed: vec![],
                 reordered: false,
+                fails_mid_loop: false,
                 diagram: Some(render(&f.name, &f.nodes)),
             });
         } else {
@@ -857,6 +954,16 @@ pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review 
             _ => {}
         }
     }
+    for finding in body_findings.into_iter().chain(new_catch_alls(base, head)) {
+        if finding.allowed.is_some() {
+            new_allows.push(finding);
+        } else {
+            new_findings.push(NewFinding {
+                severity: severity(&finding).into(),
+                finding,
+            });
+        }
+    }
     let bad = new_bad_allows(base, head);
     new_findings.extend(bad.into_iter().map(|finding| NewFinding {
         severity: "warning".into(),
@@ -886,7 +993,11 @@ pub fn compare(base: &Report, head: &Report, collapse_diagrams: bool) -> Review 
         })
     };
     let altered = |f: &FnChange| {
-        f.returns.is_some() || f.reordered || jumps(f) || f.changed.iter().any(alters_behaviour)
+        f.returns.is_some()
+            || f.reordered
+            || f.fails_mid_loop
+            || jumps(f)
+            || f.changed.iter().any(alters_behaviour)
     };
     let risk = if new_findings.iter().any(|f| f.severity == "error") {
         Risk::High
@@ -1150,6 +1261,9 @@ fn markdown(r: &Review, collapse: bool, diagrams: bool) -> String {
         }
         if f.reordered {
             s += "- exits in a different order\n";
+        }
+        if f.fails_mid_loop {
+            s += "- a `?` now runs inside a loop: a failure part way leaves the earlier iterations' work done\n";
         }
         s += "\n";
         if let Some(d) = f.diagram.as_ref().filter(|_| diagrams && i < MAX_DIAGRAMS) {
