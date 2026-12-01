@@ -11,6 +11,7 @@ use std::path::Path;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
+use syn::visit_mut::{self as visit_mut, VisitMut};
 use syn::{Attribute, Block, Expr, ReturnType, Signature, Stmt, Token, Type};
 
 pub mod review;
@@ -567,6 +568,124 @@ fn first_type_arg(p: &syn::TypePath) -> Option<&Type> {
         syn::GenericArgument::Type(t) => Some(t),
         _ => None,
     })
+}
+
+/// Replaces each macro call that wraps items, like `cfg_rt! { pub fn f() { .. } }`,
+/// with those items, wherever items go: files, modules, fn bodies, impls and
+/// traits. Assumes the macro emits them as written, as cfg-style wrappers do.
+/// A call is kept when its tokens aren't all items, so a `?` in it stays counted.
+struct SpliceItemMacros;
+
+/// The items a macro call wraps, read as `T`s: `None` unless every one parses
+/// and none is itself a macro call left unspliced.
+fn wrapped<T: syn::parse::Parse>(
+    m: &syn::Macro,
+    splice: impl Fn(&mut Vec<T>),
+    opaque: impl Fn(&T) -> bool,
+) -> Option<Vec<T>> {
+    let mut items = syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream| {
+            let mut v = vec![];
+            while !input.is_empty() {
+                v.push(input.parse()?);
+            }
+            Ok(v)
+        },
+        m.tokens.clone(),
+    )
+    .ok()?;
+    splice(&mut items);
+    (!items.is_empty() && !items.iter().any(opaque)).then_some(items)
+}
+
+fn splice_items(items: &mut Vec<syn::Item>) {
+    for item in std::mem::take(items) {
+        match item {
+            syn::Item::Macro(m) if m.ident.is_none() && !is_test(&m.attrs) => {
+                match wrapped(&m.mac, splice_items, opaque_item) {
+                    Some(inner) => items.extend(inner),
+                    None => items.push(syn::Item::Macro(m)),
+                }
+            }
+            other => items.push(other),
+        }
+    }
+}
+
+fn opaque_item(i: &syn::Item) -> bool {
+    // A `macro_rules!` definition is an item of its own.
+    matches!(i, syn::Item::Macro(m) if m.ident.is_none()) || matches!(i, syn::Item::Verbatim(_))
+}
+
+impl VisitMut for SpliceItemMacros {
+    fn visit_file_mut(&mut self, f: &mut syn::File) {
+        splice_items(&mut f.items);
+        visit_mut::visit_file_mut(self, f);
+    }
+
+    fn visit_item_mod_mut(&mut self, m: &mut syn::ItemMod) {
+        if let Some((_, items)) = &mut m.content {
+            splice_items(items);
+        }
+        visit_mut::visit_item_mod_mut(self, m);
+    }
+
+    fn visit_block_mut(&mut self, b: &mut Block) {
+        for stmt in std::mem::take(&mut b.stmts) {
+            match stmt {
+                Stmt::Macro(m) if !is_test(&m.attrs) => {
+                    match wrapped(&m.mac, splice_items, opaque_item) {
+                        Some(inner) => b.stmts.extend(inner.into_iter().map(Stmt::Item)),
+                        None => b.stmts.push(Stmt::Macro(m)),
+                    }
+                }
+                other => b.stmts.push(other),
+            }
+        }
+        visit_mut::visit_block_mut(self, b);
+    }
+
+    fn visit_item_impl_mut(&mut self, i: &mut syn::ItemImpl) {
+        fn splice(items: &mut Vec<syn::ImplItem>) {
+            for item in std::mem::take(items) {
+                match item {
+                    syn::ImplItem::Macro(m) if !is_test(&m.attrs) => {
+                        let opaque = |i: &syn::ImplItem| {
+                            matches!(i, syn::ImplItem::Macro(_) | syn::ImplItem::Verbatim(_))
+                        };
+                        match wrapped(&m.mac, splice, opaque) {
+                            Some(inner) => items.extend(inner),
+                            None => items.push(syn::ImplItem::Macro(m)),
+                        }
+                    }
+                    other => items.push(other),
+                }
+            }
+        }
+        splice(&mut i.items);
+        visit_mut::visit_item_impl_mut(self, i);
+    }
+
+    fn visit_item_trait_mut(&mut self, t: &mut syn::ItemTrait) {
+        fn splice(items: &mut Vec<syn::TraitItem>) {
+            for item in std::mem::take(items) {
+                match item {
+                    syn::TraitItem::Macro(m) if !is_test(&m.attrs) => {
+                        let opaque = |i: &syn::TraitItem| {
+                            matches!(i, syn::TraitItem::Macro(_) | syn::TraitItem::Verbatim(_))
+                        };
+                        match wrapped(&m.mac, splice, opaque) {
+                            Some(inner) => items.extend(inner),
+                            None => items.push(syn::TraitItem::Macro(m)),
+                        }
+                    }
+                    other => items.push(other),
+                }
+            }
+        }
+        splice(&mut t.items);
+        visit_mut::visit_item_trait_mut(self, t);
+    }
 }
 
 /// Finds every fn: free, impl, trait methods with or without a body, in inline
@@ -6527,7 +6646,10 @@ impl Report {
         let mut parsed = vec![];
         for (file, module, src) in &pending {
             match syn::parse_file(src) {
-                Ok(p) => parsed.push((file, module, src, p)),
+                Ok(mut p) => {
+                    SpliceItemMacros.visit_file_mut(&mut p);
+                    parsed.push((file, module, src, p))
+                }
                 Err(e) => self.parse_failures.push(ParseFailure {
                     file: file.clone(),
                     message: e.to_string(),
