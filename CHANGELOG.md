@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.0
+
+- errpath analyses the functions inside a macro that wraps items, like `cfg_rt! { pub fn f() { .. } }`, in a module, an `impl`, a `trait` or a fn body. The wrapper can hold `macro_rules!` definitions too.
+
 ## 0.6.0
 
 - The `no-stuck-flag` rule flags a `?` or `return` that leaves a function between setting something and undoing it: a flag, a counter, a key, a lock, or a helper method that does one of these to `self`. It follows references, clones of shared handles, tuples, wrappers and call results to the state they reach.
