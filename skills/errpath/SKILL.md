@@ -106,4 +106,4 @@ Keep `fail-on` at `never` until the team has read a few weeks of output. `commen
 
 ## Limits
 
-`errpath` sees syntax only: code inside macros, the receiver type of a method call and `impl From` bodies stay out of view. Pair it with tests and Clippy. The README lists each limit.
+`errpath` sees syntax only: code inside macro calls (it reads functions in item wrappers like `cfg_rt!`), the receiver type of a method call and `impl From` bodies stay out of view. Pair it with tests and Clippy. The README lists each limit.

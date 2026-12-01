@@ -524,7 +524,7 @@ The reason is required, and every new allow still appears in the review, so noth
 <details>
 <summary>What syntax alone can't see</summary>
 
-- **Macros.** A `?` inside a macro call is counted but not placed. Functions wrapped entirely in a macro, like `cfg_rt! { .. }`, aren't analysed, and the review lists the file and line of each `?` inside them.
+- **Macros.** A `?` inside a macro call is counted but not placed. errpath reads the functions inside a macro that wraps items, like `cfg_rt! { pub fn f() { .. } }`, as written. When a macro's tokens don't parse as items, errpath skips its functions and the review lists the file and line of each `?` inside them.
 - **Types.** `errpath` names each error from the called function's signature, matched by name across the crate. A binary and its package's library count as separate crates, as `rustc` builds them. On real crates about half of steps get a named error. The rest show the enclosing function's error, or "unknown error". Names are matched without `use` paths, so a crate fn can claim a call to a dependency's fn of the same name. A method call like `x.load()` matches within its own file, since syntax can't tell the type of `x`.
 - **Implicit conversions.** A change inside `impl From<A> for B` doesn't appear at the `?` that uses it.
 - **Data flow.** A loop with nothing fallible can set a variable that a later `if` fails on. The two aren't connected.

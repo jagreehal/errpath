@@ -1099,7 +1099,7 @@ fn a_file_in_two_crates_resolves_only_what_they_agree_on() {
 #[test]
 fn macros_wrapping_items_are_counted_once() {
     let r = analyse(
-        "ffi_fn! { fn a() { b()?; c()?; } }
+        "ffi_fn! { a => { b()?; c()?; } }
          macro_rules! m { ($($x:expr)?) => {} }
          fn d() -> Result<(), E> { ready!(e()?); Ok(()) }",
     );
@@ -3514,7 +3514,7 @@ impl ApiError { fn code(&self) -> u16 { match self { Self::A => 1, _ => 2 } } }"
     fn unseen_changes_are_said_out_loud() {
         let r = diff("fn f() {}", "fn f() { ready!(a()?); }");
         assert_eq!(r.functions[0].added[0].kind, ItemKind::MacroTry);
-        let r = diff("fn f() {}", "fn f() {} wrap! { fn g() { a()?; } }");
+        let r = diff("fn f() {}", "fn f() {} wrap! { g => { a()?; } }");
         assert!(
             r.changed && r.notes[0].contains("from 0 to 1"),
             "{:?}",
@@ -3653,7 +3653,7 @@ impl ApiError { fn code(&self) -> u16 { match self { Self::A => 1, _ => 2 } } }"
     fn every_result_says_what_it_could_not_see() {
         let r = diff(
             "fn f() { ready!(a()?); }",
-            "fn f() { ready!(a()?); } wrap! { fn g() { b()?; } }",
+            "fn f() { ready!(a()?); } wrap! { g => { b()?; } }",
         );
         assert_eq!((r.coverage.macro_try, r.coverage.item_macro_try), (1, 1));
         assert!(
@@ -4923,6 +4923,43 @@ fn review_regression_const_initializer_keeps_nested_functions() {
         "{:?}",
         r.functions
     );
+}
+
+#[test]
+fn review_regression_item_macro_inside_impl_is_analysed() {
+    let r =
+        analyse("struct S; impl S { cfg_rt! { pub fn f() -> Result<(), E> { work()?; Ok(()) } } }");
+    assert_eq!(r.functions.len(), 1, "{:?}", r.functions);
+    assert_eq!(r.functions[0].name, "f");
+    assert_eq!(r.coverage.item_macro_try, 0);
+}
+
+#[test]
+fn review_regression_item_macro_inside_fn_is_analysed() {
+    let r = analyse("fn outer() { cfg_rt! { fn inner() -> Result<(), E> { work()?; Ok(()) } } }");
+    let ids: Vec<_> = r.functions.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["outer", "outer::inner"]);
+}
+
+#[test]
+fn review_regression_item_wrapper_with_macro_definition_keeps_functions() {
+    let r = analyse(
+        "cfg_rt! { macro_rules! helper { () => { 1 } } fn f() -> Result<(), E> { work()?; Ok(()) } }",
+    );
+    let ids: Vec<_> = r.functions.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["f"]);
+    assert_eq!(r.coverage.item_macro_try, 0);
+}
+
+#[test]
+fn fns_inside_item_macros_are_analysed() {
+    let r = analyse(
+        "cfg_rt! { pub fn a() -> Result<(), E> { b()?; Ok(()) } mod m { inner! { fn c() { d().unwrap(); } } } }",
+    );
+    let ids: Vec<_> = r.functions.iter().map(|f| f.id.as_str()).collect();
+    assert_eq!(ids, ["a", "m::c"]);
+    assert_eq!(r.functions[0].line, 1);
+    assert_eq!(r.coverage.item_macro_try, 0);
 }
 
 #[test]
