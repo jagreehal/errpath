@@ -125,6 +125,16 @@ fn silent(id: u32, tx: Sender<u32>) -> Result<u32, AppError> {
     Ok(c)
 }
 
+fn fallbacks(id: u32) -> Result<u32, AppError> {
+    let a = fetch(id).map_or(0, |v| v + 1);
+    let b = fetch(a).unwrap_or_else(|_| 0);
+    let c = fetch(b).map_or_else(|_| 0, |v| v + 1);
+    let d = fetch(c).unwrap_or_else(|e| recover(e));
+    let e = fetch(d).unwrap_err();
+    let f = fetch(d).expect_err("must fail");
+    Ok(d)
+}
+
 fn panics(id: u32) -> u32 {
     if id == 0 {
         panic!("zero");

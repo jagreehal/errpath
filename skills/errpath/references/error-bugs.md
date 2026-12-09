@@ -22,9 +22,10 @@ the kind that names its cause.
    file contents, a network reply, a config value, an empty collection. An
    `expect` message or an allow reason states the invariant; check that some
    line actually enforces it on every path.
-2. **Dropped error.** `let _ =`, `.ok()`, `.unwrap_or_default()`, `if let Ok`
-   with no `else`, a discarded `JoinHandle`, or an ignored `#[must_use]` value.
-   The caller now sees success, or a default value it treats as real data.
+2. **Dropped error.** `let _ =`, `.ok()`, `.unwrap_or_default()`,
+   `.map_or(x, ..)`, `.unwrap_or_else(|_| ..)`, `if let Ok` with no `else`, a
+   discarded `JoinHandle`, or an ignored `#[must_use]` value. The caller now
+   sees success, or a default value it treats as real data.
 3. **Lost context.** `map_err(|_| ..)` or a `From` impl discards the source
    error, so the cause never reaches logs or the caller. A `.context` message
    says something the code does not do.

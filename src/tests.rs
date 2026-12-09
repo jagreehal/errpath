@@ -1115,6 +1115,195 @@ fn unwrap_or_on_an_unknown_receiver_is_not_reported() {
 }
 
 #[test]
+fn every_result_method_that_panics_or_drops_the_error_is_reported() {
+    let cases = [
+        ("unwrap_err()", Some(NO_PANIC)),
+        ("expect_err(\"e\")", Some(NO_PANIC)),
+        ("map_or(0, |v| v)", Some(NO_SWALLOW)),
+        ("unwrap_or_else(|_| 0)", Some(NO_SWALLOW)),
+        ("unwrap_or_else(|_e: E| 0)", Some(NO_SWALLOW)),
+        ("map_or_else(|_| 0, |v| v)", Some(NO_SWALLOW)),
+        // The fallback takes the error, so it may handle it.
+        ("unwrap_or_else(|e| log(e))", None),
+        ("unwrap_or_else(|_e| log(_e))", None),
+        (
+            "unwrap_or_else(|_e| { eprintln!(\"failed: {_e}\"); 0 })",
+            None,
+        ),
+        (
+            "unwrap_or_else(|_e| { eprintln!(r#\"failed: {_e:?}\"#); 0 })",
+            None,
+        ),
+        (
+            "map_err(|_e| format!(r\"failed: {_e}\")).unwrap_or(0)",
+            Some(NO_SWALLOW),
+        ),
+        ("map_or_else(|e| log(e), |v| v)", None),
+        ("unwrap_or_else(fallback)", None),
+    ];
+    // Any chain in front leaves the verdict alone, and so does an Option.
+    for (call, rule) in cases {
+        for prefix in [
+            "",
+            ".await",
+            ".map_err(E::from)",
+            ".map(|v| v + 1).await",
+            ".inspect_err(|e| dbg!(e)).map(|v| v)",
+            ".map(|v| v + 1).map_err(E::from)",
+            ".map_err(E::from).map(|v| v + 1).context(\"c\").inspect(|_| ())",
+        ] {
+            let src = format!(
+                "fn c() -> Result<u32, E> {{ Ok(1) }}
+                 fn o() -> Option<u32> {{ None }}
+                 async fn f() {{ let _x = c(){prefix}.{call}; }}
+                 fn g() {{ let _x = o().{call}; }}"
+            );
+            let r = analyse(&src);
+            let got: Vec<_> = r
+                .findings
+                .iter()
+                .map(|f| (f.rule.as_str(), f.function.as_deref()))
+                .collect();
+            let want: Vec<_> = rule.iter().map(|r| (*r, Some("f"))).collect();
+            // `unwrap_err` and `expect_err` exist only on `Result`.
+            let got: Vec<_> = got
+                .into_iter()
+                .filter(|g| g.0 != NO_PANIC || g.1 == Some("f"))
+                .collect();
+            assert_eq!(got, want, "{src}");
+        }
+    }
+}
+
+#[test]
+fn map_before_map_err_reports_dropped_errors() {
+    for fallback in ["unwrap_or(0)", "map_or(0, |v| v)", "unwrap_or_else(|_| 0)"] {
+        let src = format!(
+            "fn c() -> Result<u32, E> {{ Ok(1) }}
+             fn f() {{ let value = c().map(|v| v + 1).map_err(E::from).{fallback}; }}"
+        );
+        let r = analyse(&src);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.rule == NO_SWALLOW && f.confidence == Confidence::Certain),
+            "expected a certain dropped-error finding for {src}; got {:?}",
+            r.findings
+        );
+    }
+}
+
+#[test]
+fn discarding_a_mapped_option_converted_to_a_result_is_reported() {
+    for conversion in ["ok_or(())", "ok_or_else(|| ())"] {
+        let src = format!(
+            "fn lookup() -> Option<u32> {{ None }}
+             fn f() {{ let _ = lookup().map(|v| v + 1).{conversion}; }}"
+        );
+        let r = analyse(&src);
+        assert!(
+            r.findings.iter().any(|f| f.rule == NO_SWALLOW),
+            "discarding the converted Result must be reported: {src}; got {:?}",
+            r.findings
+        );
+    }
+}
+
+#[test]
+fn discarding_a_result_made_from_an_option_is_reported() {
+    let mut missed = Vec::new();
+    for chain in [
+        "map(|v| v + 1).context(\"missing\")",
+        "map(|v| v + 1).with_context(|| \"missing\")",
+        "ok_or(()).map(|v| v + 1)",
+        "ok_or_else(|| ()).inspect(|_| ())",
+    ] {
+        let src = format!(
+            "use anyhow::Context;
+             fn lookup() -> Option<u32> {{ None }}
+             fn f() {{ let _ = lookup().{chain}; }}"
+        );
+        let r = analyse(&src);
+        if !r.findings.iter().any(|f| f.rule == NO_SWALLOW) {
+            missed.push(chain);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "discarded Results not reported: {missed:?}"
+    );
+}
+
+#[test]
+fn a_fallback_that_logs_the_error_in_a_raw_string_is_handling_it() {
+    let r = analyse(
+        r##"fn c() -> Result<u32, String> { Err(String::new()) }
+            fn f() {
+                let value = c().unwrap_or_else(|_e| {
+                    eprintln!(r#"request failed: {_e}"#);
+                    0
+                });
+            }"##,
+    );
+    assert!(
+        !r.findings.iter().any(|f| f.rule == NO_SWALLOW),
+        "the fallback logs its error: {:?}",
+        r.findings
+    );
+}
+
+#[test]
+fn dropped_errors_are_reported_through_map() {
+    let r = analyse(
+        "fn c() -> Result<u32, E> { Ok(1) }
+         fn o() -> Option<u32> { None }
+         fn f(m: M) {
+             let _a = c().map(|v| v + 1).unwrap_or(0);
+             let _ = c().map(|v| v + 1);
+             let _b = o().map(|v| v + 1).unwrap_or(0);
+             let _ = o().map(|v| v + 1);
+             let _c = m.iter().map(|v| v + 1).unwrap_or_default();
+             let _ = o().map(|v| v + 1).ok_or(());
+             let _ = o().map(|v| v + 1).context(\"missing\");
+             let _ = o().map(|v| v + 1).with_context(|| \"missing\");
+             let _ = o().ok_or(()).map(|v| v + 1);
+             let _ = o().ok_or_else(|| ()).inspect(|_| ());
+             let _ = o().ok_or(());
+             let _d = o().ok_or(()).unwrap_or(0);
+         }",
+    );
+    let got: Vec<_> = r
+        .findings
+        .iter()
+        .map(|f| (f.line, f.confidence, f.message.as_str()))
+        .collect();
+    assert_eq!(
+        got[..2],
+        [
+            (
+                4,
+                Confidence::Certain,
+                "`unwrap_or` drops the error from `c`"
+            ),
+            (5, Confidence::Certain, "`let _ =` drops the error from `c`"),
+        ]
+    );
+    // A conversion makes a `Result`, whatever the `Option` came from. The
+    // last line is quiet: its fallback stands in for a missing value.
+    let made = &got[2..];
+    let want: Vec<_> = (9..=14)
+        .map(|l| {
+            (
+                l,
+                Confidence::Possible,
+                "`let _ =` drops the error from `o`",
+            )
+        })
+        .collect();
+    assert_eq!(made, want);
+}
+
+#[test]
 fn allow_marker_inside_a_string_is_ignored() {
     let (allows, bad) = parse_allows("let s = \"// errpath: allow(nonsense\";");
     assert!(allows.is_empty() && bad.is_empty());

@@ -420,8 +420,8 @@ flowchart LR
 
 | Risk | Change |
 | --- | --- |
-| **High** | An error is certainly dropped: `let _ = commit();`, `commit().ok();` |
-| **Moderate** | A new `unwrap`, `expect`, `panic!` or `todo!` |
+| **High** | An error is certainly dropped: `let _ = commit();`, `commit().ok();`, `commit().map_or(0, ..)`, `commit().unwrap_or_else(\|_\| 0)` |
+| **Moderate** | A new `unwrap`, `expect`, `unwrap_err`, `expect_err`, `panic!` or `todo!` |
 | | An error may be dropped, but the callee's type isn't visible: `let _ = tx.send(1);` |
 | | A step moved into or out of a branch or loop, or a condition changed |
 | | An error conversion changed: `map_err(Top::A)` to `map_err(Top::B)` |
@@ -530,7 +530,7 @@ The reason is required, and every new allow still appears in the review, so noth
 - **Data flow.** A loop with nothing fallible can set a variable that a later `if` fails on. The two aren't connected.
 - **Identical calls.** Steps are identified by callee, not arguments, so swapping two `read(r)?` calls that differ only in their arguments looks the same.
 - **Diverging calls.** A call to a `fn() -> !` isn't known to stop the path, and `while true {}` isn't treated as endless.
-- **Recovery.** `if let Err(e) = a() { log(e) }`, and a `match` on `Ok`/`Err` with nothing fallible in its arms, show as a handled step. The diagram shows that the error stops there, and leaves out what the handler does with it. A returned arm that rebinds or assigns its error before returning it shows neither a handled step nor an exit. `unwrap_or_else` and `or_else` count as plain calls.
+- **Recovery.** `if let Err(e) = a() { log(e) }`, and a `match` on `Ok`/`Err` with nothing fallible in its arms, show as a handled step. The diagram shows that the error stops there, and leaves out what the handler does with it. A returned arm that rebinds or assigns its error before returning it shows neither a handled step nor an exit. `or_else` counts as a plain call, and so does an `unwrap_or_else` or `map_or_else` whose fallback takes the error.
 - **Test code.** `#[test]`, `#[cfg(test)]` and a package's `tests/`, `benches/` and `examples/` are skipped. Code behind `cfg(any(test, feature = "..."))` is analysed, because a feature can be on in production.
 
 These edits produce a report even though behaviour stays the same:

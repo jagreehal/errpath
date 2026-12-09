@@ -46,8 +46,8 @@ If the project ran `cargo errpath init`, Claude Code hooks already do this: one 
 
 | Rule | Meaning | Action |
 | --- | --- | --- |
-| `no-panic` | The change added a panic path | Return the error, or allow it with the invariant that holds |
-| `no-swallow` | The change dropped an error | Propagate it with `?`, or handle it with `if let Err(e) = ..` when the caller shouldn't fail. Otherwise allow it with the reason |
+| `no-panic` | The change added a panic path: `unwrap`, `expect`, `unwrap_err`, `expect_err` or a panic macro | Return the error, or allow it with the invariant that holds |
+| `no-swallow` | The change dropped an error: `let _ =`, `.ok();`, or a fallback that ignores it, like `map_or(0, ..)` or `unwrap_or_else(\|_\| 0)` | Propagate it with `?`, or handle it with `if let Err(e) = ..` when the caller shouldn't fail. Otherwise allow it with the reason |
 | `no-trace` | The change handles or ignores an error without recording it, so it never reaches traces | Record it in the handler: `tracing::warn!(error = %e, "..")`, or `ctx.record_error(&e)` with autotel. Otherwise allow it with the reason |
 | `no-stuck-flag` | A `?` or `return` leaves between setting a flag, counter, key or lock and undoing it | Check before setting it, or undo it in a guard's `Drop` |
 | `no-discard` (possible) | `map_err(\|_\| ..)` throws away the error it converts | Keep the source: `map_err(\|e\| MyError::Io(e))`. Otherwise allow it with the reason |
