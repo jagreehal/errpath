@@ -1625,6 +1625,43 @@ fn strip_await(mut e: &Expr) -> &Expr {
     }
 }
 
+/// `|_|`, or `|_e|` that the body never uses.
+fn discards(c: &syn::ExprClosure) -> bool {
+    let mut p = c.inputs.first();
+    if let Some(syn::Pat::Type(t)) = p {
+        p = Some(&*t.pat);
+    }
+    c.inputs.len() == 1
+        && match p {
+            Some(syn::Pat::Wild(_)) => true,
+            Some(syn::Pat::Ident(i)) => {
+                let name = i.ident.to_string();
+                name.starts_with('_') && !mentions(c.body.to_token_stream(), &name)
+            }
+            _ => false,
+        }
+}
+
+/// The call at the root of a chain of methods that hand a `Result` on, and
+/// whether one of them makes a `Result` whatever the root returns: `ok_or`
+/// and `ok_or_else` always do, and `context` does to an `Option`.
+fn chain_root(mut e: &Expr) -> (&Expr, bool) {
+    let mut made = false;
+    loop {
+        match strip_await(e) {
+            Expr::MethodCall(m)
+                if is_adapter(m)
+                    || ["map", "inspect", "inspect_err"]
+                        .contains(&m.method.to_string().as_str()) =>
+            {
+                made |= m.method != "map_err" && is_adapter(m);
+                e = &m.receiver
+            }
+            other => return (other, made),
+        }
+    }
+}
+
 fn ok_receiver(e: &Expr) -> Option<&Expr> {
     match e {
         Expr::MethodCall(m) if m.method == "ok" && m.args.is_empty() => Some(&m.receiver),
@@ -3223,14 +3260,16 @@ impl<'a> Walker<'a> {
 
     /// `None` when the expression provably can't carry an error.
     fn fallibility(&self, e: &Expr) -> Option<Confidence> {
-        let callee = step_label(e).0;
+        let (root, made) = chain_root(e);
+        let callee = step_label(root).0;
         // `x.send()` matched by method name alone says nothing about `x`.
         if callee.method && callee.owner.is_none() {
             return Some(Confidence::Possible);
         }
         match self.index.resolve(&callee, self.owner) {
             Some(Returns::Result { .. }) => Some(Confidence::Certain),
-            Some(_) => None,
+            // A `Result` made from an `Option`: its error says only "missing".
+            Some(_) => made.then_some(Confidence::Possible),
             None => Some(Confidence::Possible),
         }
     }
@@ -3244,7 +3283,7 @@ impl<'a> Walker<'a> {
         if let Some(confidence) = self.fallibility(target) {
             let first = whole.start().line;
             let allowed = self.allowed(NO_SWALLOW, first, whole.end().line);
-            let name = step_label(target).1;
+            let name = step_label(chain_root(target).0).1;
             self.nodes.push(Node::Swallow {
                 name,
                 how: how.into(),
@@ -3529,7 +3568,7 @@ impl<'ast> Visit<'ast> for Walker<'_> {
         }
         let method = m.method.to_string();
         match (method.as_str(), m.args.len()) {
-            ("unwrap", 0) | ("expect", 1) => {
+            ("unwrap", 0) | ("expect", 1) | ("unwrap_err", 0) | ("expect_err", 1) => {
                 let at = line(&m.method);
                 let allowed = self.allowed(NO_PANIC, m.span().start().line, m.span().end().line);
                 let name = format!("{}.{method}", step_label(&m.receiver).1);
@@ -3541,9 +3580,17 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                 });
             }
             // Most of these are on Option, so an unknown receiver is skipped.
-            // Real type information would find the rest.
             ("unwrap_or_default", 0) | ("unwrap_or", 1)
                 if self.fallibility(&m.receiver) == Some(Confidence::Certain) =>
+            {
+                self.swallow(m.span(), &method, &m.receiver);
+            }
+            // A fallback that takes the error may handle it, so only one that
+            // ignores it counts.
+            ("map_or", 2) | ("unwrap_or_else", 1) | ("map_or_else", 2)
+                if (method == "map_or"
+                    || matches!(&m.args[0], Expr::Closure(c) if discards(c)))
+                    && self.fallibility(&m.receiver) == Some(Confidence::Certain) =>
             {
                 self.swallow(m.span(), &method, &m.receiver);
             }
@@ -5384,10 +5431,10 @@ fn mentions(tokens: TokenStream, name: &str) -> bool {
     tokens.into_iter().any(|t| match t {
         TokenTree::Ident(i) => i == name,
         TokenTree::Group(g) => mentions(g.stream(), name),
-        // An inline format argument: `format!("{_e}")`, `"{_e:?}"`.
+        // An inline format argument: `format!("{_e}")`, `"{_e:?}"`, `r#"{_e}"#`.
         TokenTree::Literal(l) => {
             let s = l.to_string();
-            s.starts_with('"')
+            (s.starts_with('"') || s.starts_with('r'))
                 && (s.contains(&format!("{{{name}}}")) || s.contains(&format!("{{{name}:")))
         }
         _ => false,
@@ -6064,22 +6111,6 @@ impl<'ast> Visit<'ast> for BodyCheck<'_> {
     }
 
     fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
-        // `|_|`, or `|_e|` that the body never uses.
-        let discards = |c: &syn::ExprClosure| {
-            let mut p = c.inputs.first();
-            if let Some(syn::Pat::Type(t)) = p {
-                p = Some(&*t.pat);
-            }
-            c.inputs.len() == 1
-                && match p {
-                    Some(syn::Pat::Wild(_)) => true,
-                    Some(syn::Pat::Ident(i)) => {
-                        let name = i.ident.to_string();
-                        name.starts_with('_') && !mentions(c.body.to_token_stream(), &name)
-                    }
-                    _ => false,
-                }
-        };
         if m.method == "map_err"
             && let Some(Expr::Closure(c)) = m.args.first().filter(|_| m.args.len() == 1)
             && discards(c)

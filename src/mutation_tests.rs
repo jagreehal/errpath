@@ -408,7 +408,9 @@ impl<'ast> Visit<'ast> for Walk<'_, '_> {
         let name = m.method.to_string();
         let call = range(&m.dot_token).start..range(m).end;
         match name.as_str() {
-            "unwrap" | "expect" => self.sites.one("unwrap-to-try", call, "?"),
+            "unwrap" | "expect" | "unwrap_err" | "expect_err" => {
+                self.sites.one("unwrap-to-try", call, "?")
+            }
             "map_err" | "context" | "with_context" | "ok_or" | "ok_or_else" => {
                 self.sites.one("drop-conversion", call, "");
                 if !m.args.is_empty() {
@@ -434,7 +436,9 @@ impl<'ast> Visit<'ast> for Walk<'_, '_> {
                     }
                 }
             }
-            "unwrap_or_default" | "unwrap_or" => self.sites.one("swallow-to-try", call, "?"),
+            "unwrap_or_default" | "unwrap_or" | "map_or" | "unwrap_or_else" | "map_or_else" => {
+                self.sites.one("swallow-to-try", call, "?")
+            }
             _ => {}
         }
         let adapter = matches!(
