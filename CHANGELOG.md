@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.0
+
+- `no-trace` accepts an arm whose pattern names one error, such as `Err(LoadError::NotInitialised) => None`, `Err(Error::Io(_)) => 0`, `e @ Err(Kind::Busy)` or `if let Err(Kind::Busy) = poll() { .. }`, the same as a guard that reads the error. A pattern that takes any error, like `Err(_)`, `Err(e)`, `Err(..)` or `Err(io::Error { .. })`, still needs the error recorded.
+
 ## 0.9.0
 
 - `no-trace` accepts a handler that stores the error where the caller sees it: `problems.push(format!("{e}"))`, `self.last_error = Some(e)` or `*out = Some(e)`. CLIs and batch jobs that collect errors into a report pass without an allow comment.
