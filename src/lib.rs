@@ -2776,6 +2776,8 @@ impl<'ast> Visit<'ast> for Walker<'_> {
                     .map(|t| (format!("if let {t}"), vec![canon(&*l.pat)]));
                 // The error arm: `then` for `if let Err`, `else` for `if let Ok`.
                 let recorded = match (tag.as_deref(), &i.else_branch) {
+                    // `if let Err(Error::NotFound) = ..`: one expected error, on purpose.
+                    (Some("Err"), _) if picks_out(&l.pat) => Recorded::Yes,
                     (Some("Err"), _) => {
                         let mut locals = Locals::default();
                         locals.visit_block(&i.then_branch);
