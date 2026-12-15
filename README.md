@@ -493,6 +493,10 @@ Every handler on a `Result` is checked, including one that ends in `return;`, `c
 - it hands the error on, with `return Err(..)`, or panics (which `no-panic` reports)
 - it emits a `tracing` event: `tracing::warn!`, `t::warn!` after `use tracing as t`, or a bare `warn!`, `error!`, `info!`, `debug!`, `trace!` or `event!` imported from `tracing`. Imports resolve as rustc does: a fn sees its own `use` items, its blocks' and its module's, and a child module doesn't inherit its parent's
 - it calls a span method that records (`record_error`, `record_exception`, `add_event`, `set_status`, `record`), or anything in [autotel](https://crates.io/crates/autotel)
+- it stores the error where the caller sees it: pushed or inserted into a collection (`problems.push(format!("{e}"))`, `report.signals.push(Signal::new(.., e))`), or assigned to a field or through a reference (`self.last_error = Some(e)`, `*out = Some(e)`). A CLI or batch job that collects errors into its output hands them on this way. A collection or struct the handler made itself doesn't count, since it ends with the handler
+- it turns the error into the handler's value: `Err(e) => ExitCode::from(e.code())`, `Err(e) => Some(json!({"error": e.to_string()}))`. A plain call such as `Err(e) => notify(e)` doesn't count, since nothing says `notify` keeps it, and neither does a yes-or-no question like `e.is_timeout()`
+
+An arm whose guard looks at the error, like `Err(e) if e.kind() == ErrorKind::NotFound => None`, picks out an error the author expects, so it passes too. A guard that doesn't read the error, like `Err(e) if retries_left() => ..`, doesn't.
 
 `log::warn!`, `eprintln!` and `println!` don't count: the first needs a bridge to reach OpenTelemetry, and the others never do. Logging in a closure or async block doesn't count either, because nothing says it runs. Reading an error doesn't handle it, so `match &r { Err(e) => .., _ => {} }` passes when `r` itself goes on to the caller: through `?`, `return`, the function's value, a local, or a closure that runs. A bare macro nothing imports, like `error!` under `#[macro_use] extern crate log`, is reported with `possible` confidence and a hint to import it from `tracing`.
 
@@ -564,6 +568,7 @@ Over the last 30 commits of three popular crates, it reported on 39 of 90: 15 lo
 cargo errpath init                                       # CI workflow and agent hooks
 cargo errpath check                                      # fmt, Clippy, errpath, deny, shear
 cargo errpath check --base origin/release                # against another base
+cargo errpath review                                     # against the same base as check
 cargo errpath review --base main                         # markdown to stdout
 cargo errpath review --base main --head my-branch        # any two refs
 cargo errpath review --base main crates/billing          # only some paths

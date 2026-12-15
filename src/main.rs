@@ -11,9 +11,10 @@ const USAGE: &str = "usage:
   cargo errpath hook <kind>          a Claude Code hook (start, edit, stop), JSON on stdin
   cargo errpath ir [path]            JSON IR for a file or directory (default: src)
   cargo errpath diagram <path> <fn>  Mermaid diagram for one function (id or name)
-  cargo errpath review --base <ref> [--head <ref>] [paths...]
+  cargo errpath review [--base <ref>] [--head <ref>] [paths...]
       [--format markdown|json] [--diagrams open|collapsed] [-o <file>]
-      without --head, reviews the work tree, uncommitted edits included";
+      without --head, reviews the work tree, uncommitted edits included;
+      without --base, compares with the same base as check";
 
 fn fail(code: i32, msg: impl std::fmt::Display) -> ! {
     eprintln!("{msg}");
@@ -89,12 +90,13 @@ fn review(args: &[&str]) {
             path => paths.push(path),
         }
     }
-    let Some(base) = base else { fail(2, USAGE) };
+    // The same base as `check`: the default branch, or the empty tree before the first commit.
+    let base = base.map_or_else(gate::default_base, String::from);
     if !["markdown", "json"].contains(&format) || !["open", "collapsed"].contains(&diagrams) {
         fail(2, USAGE);
     }
     let options = Options {
-        base,
+        base: &base,
         head,
         paths: &paths,
         collapse_diagrams: diagrams == "collapsed",
