@@ -278,6 +278,56 @@ fn is_err_ctor(imports: &[&Imports], path: &syn::Path) -> bool {
     }
 }
 
+/// `Err(NotInitialised)`, `Err(Error::Io(_))`, `e @ Err(Kind::Busy)`, or an `|`
+/// of them: a pattern that names one error rather than taking every error.
+/// Like a guard that reads the error, it picks out an error the author expects.
+pub(crate) fn picks_out(p: &syn::Pat) -> bool {
+    let p = unguarded(p);
+    if let Some(inner) = err_inner(p) {
+        return !takes_any(inner);
+    }
+    match p {
+        syn::Pat::Ident(i) => i.subpat.as_ref().is_some_and(|(_, s)| picks_out(s)),
+        syn::Pat::Paren(p) => picks_out(&p.pat),
+        syn::Pat::Or(o) => {
+            o.cases.iter().any(picks_out)
+                && o.cases
+                    .iter()
+                    .all(|c| picks_out(c) || result_pat(c).as_deref() == Some("Ok"))
+        }
+        _ => false,
+    }
+}
+
+/// What `Err(..)` holds that still takes every error: `_`, `e`, `..`, `&e`,
+/// `e @ _`, `Busy | _`, `[..]`, or a whole struct like `Error { .. }` or
+/// `io::Error(_)` (a glob-imported variant needs its path to count).
+fn takes_any(p: &syn::Pat) -> bool {
+    match p {
+        syn::Pat::Rest(_) => true,
+        syn::Pat::Reference(r) => takes_any(&r.pat),
+        syn::Pat::Paren(p) => takes_any(&p.pat),
+        syn::Pat::Ident(i) => i
+            .subpat
+            .as_ref()
+            .map_or(always_matches(p), |(_, s)| takes_any(s)),
+        syn::Pat::Or(o) => o.cases.iter().any(takes_any),
+        syn::Pat::Struct(s) => names_type(&s.path) && s.fields.iter().all(|f| takes_any(&f.pat)),
+        syn::Pat::TupleStruct(t) => names_type(&t.path) && t.elems.iter().all(takes_any),
+        syn::Pat::Slice(s) => s.elems.iter().all(takes_any),
+        _ => always_matches(p),
+    }
+}
+
+/// `Error`, `io::Error`, `crate::Error`: a type, where `Error::Io` is a variant.
+fn names_type(p: &syn::Path) -> bool {
+    p.segments
+        .iter()
+        .rev()
+        .nth(1)
+        .is_none_or(|s| s.ident.to_string().starts_with(char::is_lowercase))
+}
+
 /// `_`, a lowercase binding, or a tuple of them: a pattern that can't fail.
 pub(crate) fn always_matches(p: &syn::Pat) -> bool {
     match p {
@@ -294,12 +344,21 @@ pub(crate) fn always_matches(p: &syn::Pat) -> bool {
     }
 }
 
-/// `Err(e)`, `Err(_)`: every error.
+/// `x` in `Err(x)`.
+fn err_inner(p: &syn::Pat) -> Option<&syn::Pat> {
+    match p {
+        syn::Pat::TupleStruct(t)
+            if t.path.segments.last().is_some_and(|s| s.ident == "Err") && t.elems.len() == 1 =>
+        {
+            t.elems.first()
+        }
+        _ => None,
+    }
+}
+
+/// `Err(e)`, `Err(_)`, `Err(..)`: every error.
 fn any_err(p: &syn::Pat) -> bool {
-    matches!(p, syn::Pat::TupleStruct(t)
-        if t.path.segments.last().is_some_and(|s| s.ident == "Err")
-            && t.elems.len() == 1
-            && t.elems.iter().all(always_matches))
+    err_inner(p).is_some_and(takes_any)
 }
 
 /// `Err(..)` itself, not wrapped.
@@ -744,10 +803,12 @@ impl Flow<'_> {
                 ..*self
             };
             let this = &flow;
-            // `Err(e) if e.kind() == NotFound => None`: the guard picks out an
-            // error the author expects, so the arm handles it on purpose.
+            // `Err(e) if e.kind() == NotFound => None` or `Err(Error::NotFound) => None`:
+            // the guard or the pattern picks out an error the author expects, so
+            // the arm handles it on purpose.
             let selects = on_err
-                && matches!(&arm.pat, syn::Pat::Guard(g) if tokens_mention(g.guard.to_token_stream(), &names, false));
+                && (picks_out(&arm.pat)
+                    || matches!(&arm.pat, syn::Pat::Guard(g) if tokens_mention(g.guard.to_token_stream(), &names, false)));
             let start = match &arm.pat {
                 syn::Pat::Guard(g) => {
                     let p = this.expr(&g.guard, tried, false);

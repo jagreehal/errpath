@@ -486,6 +486,76 @@ fn an_error_stored_for_the_caller_is_handed_on() {
 }
 
 #[test]
+fn a_pattern_that_names_one_error_handles_it_on_purpose() {
+    let src = r#"
+        fn variant() -> Option<u32> { match load() { Ok(v) => Some(v), Err(LoadError::NotInitialised) => None, Err(e) => return Some(fail(e)) } }
+        fn with_fields() -> u32 { match load() { Ok(v) => v, Err(Error::Io(_)) => 0, Err(e) => panic!("{e}") } }
+        fn imported_unit() -> u32 { match load() { Ok(v) => v, Err(NotFound) => 0, Err(e) => panic!("{e}") } }
+        fn bound() -> u32 { match load() { Ok(v) => v, e @ Err(Kind::Busy) => retry(e), Err(e) => panic!("{e}") } }
+        fn either() -> u32 { match load() { Ok(v) => v, Err(Kind::Busy | Kind::Again) => 0, Err(e) => panic!("{e}") } }
+        fn or_arms() -> u32 { match load() { Ok(v) => v, Err(Kind::Busy) | Err(Kind::Again) => 0, Err(e) => panic!("{e}") } }
+        fn if_let_variant() -> Option<u32> { if let Err(LoadError::NotInitialised) = load() { return None; } Some(1) }
+        fn literal() -> u32 { match code() { Ok(v) => v, Err(404) => 0, Err(e) => panic!("{e}") } }
+
+        fn catch_all_binding() -> u32 { match load() { Ok(v) => v, Err(e) => 0 } }
+        fn catch_all_wild() -> u32 { match load() { Ok(v) => v, Err(_) => 0 } }
+        fn variant_then_drop() -> u32 { match load() { Ok(v) => v, Err(Kind::Busy) => 0, Err(_) => 1 } }
+        fn mixed_or() -> u32 { match load() { Ok(v) => v, Err(Kind::Busy) | Err(_) => 0 } }
+        fn if_let_any() { if let Err(e) = load() { retry(); } }
+        fn rest() -> u32 { match load() { Ok(v) => v, Err(..) => 0 } }
+        fn by_ref() -> u32 { match load() { Ok(v) => v, Err(&e) => 0 } }
+        fn bound_wild() -> u32 { match load() { Ok(v) => v, Err(e @ _) => 0 } }
+        fn nested_or() -> u32 { match load() { Ok(v) => v, Err(Kind::Busy | _) => 0 } }
+        fn whole_struct() -> u32 { match load() { Ok(v) => v, Err(Error { .. }) => 0 } }
+        fn whole_tuple() -> u32 { match load() { Ok(v) => v, Err(Error(_, _)) => 0 } }
+        fn module_struct() -> u32 { match load() { Ok(v) => v, Err(io::Error { .. }) => 0 } }
+        fn crate_tuple() -> u32 { match load() { Ok(v) => v, Err(crate::Error(e)) => 0 } }
+        fn slice() -> u32 { match load() { Ok(v) => v, Err([..]) => 0 } }
+        fn if_let_rest() { if let Err(..) = load() { retry(); } }
+        fn if_let_struct() { if let Err(io::Error { .. }) = load() { retry(); } }
+    "#;
+    let r = analyse(src);
+    let no_trace = |id: &str| {
+        findings_in(&r, id)
+            .iter()
+            .filter(|f| f.rule == NO_TRACE)
+            .count()
+    };
+    for id in [
+        "variant",
+        "with_fields",
+        "imported_unit",
+        "bound",
+        "either",
+        "or_arms",
+        "if_let_variant",
+        "literal",
+    ] {
+        assert_eq!(no_trace(id), 0, "{id} picks out one error");
+    }
+    for id in [
+        "catch_all_binding",
+        "catch_all_wild",
+        "variant_then_drop",
+        "mixed_or",
+        "if_let_any",
+        "rest",
+        "by_ref",
+        "bound_wild",
+        "nested_or",
+        "whole_struct",
+        "whole_tuple",
+        "module_struct",
+        "crate_tuple",
+        "slice",
+        "if_let_rest",
+        "if_let_struct",
+    ] {
+        assert_eq!(no_trace(id), 1, "{id} takes any error and drops it");
+    }
+}
+
+#[test]
 fn a_guard_that_picks_out_an_error_handles_it_on_purpose() {
     let src = r#"
         fn absent() -> Option<String> { match read() { Ok(s) => Some(s), Err(e) if e.kind() == NotFound => None, Err(e) => return Err(e) } }
