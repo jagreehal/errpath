@@ -423,6 +423,105 @@ fn findings_in<'a>(r: &'a Report, id: &str) -> Vec<&'a Finding> {
         .collect()
 }
 
+fn no_trace(r: &Report, id: &str) -> usize {
+    findings_in(r, id)
+        .iter()
+        .filter(|f| f.rule == NO_TRACE)
+        .count()
+}
+
+#[test]
+fn an_error_stored_for_the_caller_is_handed_on() {
+    let src = r#"
+        fn collected(out: &mut Vec<String>) { if let Err(e) = a() { out.push(e.to_string()); } }
+        fn formatted(inv: &mut Inv) { match a() { Ok(_) => {}, Err(e) => inv.problems.push(format!("a: {e}")) } }
+        fn wrapped(r: &mut Report) { if let Err(e) = a() { r.status = Failed; r.signals.push(Signal::new(High, e)); } }
+        fn debug_capture(out: &mut Vec<String>) { if let Err(err) = a() { out.push(format!("{err:?}")); } }
+        fn assigned(s: &mut S) { if let Err(e) = a() { s.last = Some(e); } }
+        fn catch_all(out: &mut Vec<String>) { match a() { Ok(v) => use_it(v), other => out.push(format!("{other:?}")) } }
+        fn nested(out: &mut Vec<E>) { match a() { Ok(_) => {}, Err(e) => match kind() { K::A => out.push(e), K::B => out.insert(0, e) } } }
+        fn one_branch(out: &mut Vec<E>) { if let Err(e) = a() { if fatal() { out.push(e); } } }
+        fn other_value(out: &mut Vec<u32>) { if let Err(e) = a() { out.push(0); } }
+        fn local_assign() { if let Err(e) = a() { let mut x = None; x = Some(e); } }
+        fn wrong_name(out: &mut Vec<String>) { if let Err(e) = a() { out.push(format!("{ee}")); } }
+        fn ok_binding(out: &mut Vec<u32>) { match a() { Ok(v) => out.push(v), Err(_) => retry() } }
+        fn deref_out(out: &mut Option<E>) { if let Err(e) = a() { *out = Some(e); } }
+        fn local_push(e2: E) { if let Err(e) = a() { let mut seen = Vec::new(); seen.push(e); } }
+        fn local_field() { match a() { Ok(_) => {}, Err(e) => { let mut r = R::default(); r.err = Some(e); } } }
+        fn plain_literal(out: &mut Vec<String>) { if let Err(e) = a() { out.push("failed: {e}".to_string()); } }
+    "#;
+    let r = analyse(src);
+    for id in [
+        "collected",
+        "formatted",
+        "wrapped",
+        "debug_capture",
+        "assigned",
+        "catch_all",
+        "nested",
+        "deref_out",
+    ] {
+        assert_eq!(
+            no_trace(&r, id),
+            0,
+            "{id} stores the error where the caller sees it"
+        );
+    }
+    for id in [
+        "one_branch",
+        "other_value",
+        "local_assign",
+        "wrong_name",
+        "ok_binding",
+        "plain_literal",
+        "local_push",
+        "local_field",
+    ] {
+        assert_eq!(
+            no_trace(&r, id),
+            1,
+            "{id} still drops the error on some path"
+        );
+    }
+}
+
+#[test]
+fn a_guard_that_picks_out_an_error_handles_it_on_purpose() {
+    let src = r#"
+        fn absent() -> Option<String> { match read() { Ok(s) => Some(s), Err(e) if e.kind() == NotFound => None, Err(e) => return Err(e) } }
+        fn transient() { match a() { Ok(_) => {}, Err(e) if e.is_timeout() => retry(), Err(e) => panic!("{e}") } }
+        fn unrelated_guard() { match a() { Ok(_) => {}, Err(e) if flag() => retry(), Err(e) => panic!("{e}") } }
+    "#;
+    let r = analyse(src);
+    assert_eq!(no_trace(&r, "absent"), 0);
+    assert_eq!(no_trace(&r, "transient"), 0);
+    assert_eq!(
+        no_trace(&r, "unrelated_guard"),
+        1,
+        "the guard doesn't look at the error"
+    );
+}
+
+#[test]
+fn an_error_turned_into_the_handlers_value_goes_on() {
+    let src = r#"
+        fn to_exit() -> ExitCode { match run() { Ok(c) => c, Err(e) => { eprintln!("{e}"); ExitCode::from(e.code()) } } }
+        fn to_message() -> Option<Value> { match load() { Ok(_) => None, Err(e) => Some(json!({"message": e.to_string()})) } }
+        fn converted() -> String { match a() { Ok(v) => v, Err(e) => e.to_string() } }
+        fn notified() { match a() { Ok(_) => {}, Err(e) => notify(e) } }
+        fn printed_value() { match a() { Ok(_) => {}, Err(e) => eprintln!("{e}") } }
+        fn predicate() -> bool { match a() { Ok(_) => false, Err(e) => e.is_timeout() } }
+        fn constant() -> u32 { match a() { Ok(v) => v, Err(e) => 0 } }
+    "#;
+    let r = analyse(src);
+    for id in ["to_exit", "to_message", "converted"] {
+        assert_eq!(no_trace(&r, id), 0, "{id}");
+    }
+    for id in ["notified", "printed_value", "predicate", "constant"] {
+        assert_eq!(no_trace(&r, id), 1, "{id}");
+    }
+}
+
 #[test]
 fn an_error_handled_without_a_trace_is_a_finding() {
     let src = "use log::info;

@@ -223,7 +223,15 @@ fn reviews_two_refs_from_a_subdirectory() {
 
     let out = review(&dir, &["--base", "no-such-ref"]);
     assert_eq!(out.status.code(), Some(1));
+    // Without --base: the same base as `check` (here the branch itself, so the work tree).
     let out = review(&dir, &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = review(&dir, &["--bogus"]);
     assert_eq!(out.status.code(), Some(2));
     std::fs::remove_dir_all(&dir).unwrap();
 }
